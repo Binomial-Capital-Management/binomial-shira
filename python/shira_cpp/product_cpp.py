@@ -39,6 +39,25 @@ def _lib() -> ctypes.CDLL:
         lib.shira_tree_linear_values.argtypes = [_P, _I32, _I64, _P, _I32, _I32, _P, _I32, _P, _P, _I32, _P, _P, _I32, _D, _D,
                                                  _D, _D, _I32, _P, _P, _P, _P]
         lib.shira_tree_linear_values.restype = ctypes.c_int
+        lib.shira_tree_linear_values_f32.argtypes = lib.shira_tree_linear_values.argtypes
+        lib.shira_tree_linear_values_f32.restype = ctypes.c_int
+        lib.shira_tree_linear_rows_f32.argtypes = [_P, _I32, _I64, _P, _I32, _I32, _P, _I32, _P, _P, _I64, _P, _P, _P, _D,
+                                                   _I32, _P]
+        lib.shira_tree_linear_rows_f32.restype = ctypes.c_int
+        lib.shira_plane_feats_f32.argtypes = [_P, _I64, _I32, _I32, _P]
+        lib.shira_plane_feats_f32.restype = ctypes.c_int
+        lib.shira_plane_regions_f32.argtypes = [_P, _P, _P, _I64, _I32, _I64, _P, _I32, _I32, _D, _I64, _D, _I32, _P, _P, _P]
+        lib.shira_plane_regions_f32.restype = ctypes.c_int
+        lib.shira_plane_fit_f32.argtypes = [_P, _P, _P, _I64, _I32, _P, _I32, _P, _P, _I32, _D, _I32, _P, _P, _P, _P, _P]
+        lib.shira_plane_fit_f32.restype = ctypes.c_int
+        lib.shira_plane_apply_f32.argtypes = [_P, _I64, _I32, _P, _I32, _P, _P, _I32, _P, _I32, _P]
+        lib.shira_plane_apply_f32.restype = ctypes.c_int
+        lib.shira_tree_linear_curv_f32.argtypes = [_P, _I32, _I64, _I64, _I64, _P, _I32, _I32, _P, _I32, _P, _P, _I32, _I32,
+                                                   _P]
+        lib.shira_tree_linear_curv_f32.restype = ctypes.c_int
+        lib.shira_tree_linear_values_curv_f32.argtypes = [_P, _I32, _I64, _P, _I32, _I32, _P, _I32, _P, _P, _I32, _P, _D, _D,
+                                                          _D, _D, _I32, _P, _P, _P, _P, _P]
+        lib.shira_tree_linear_values_curv_f32.restype = ctypes.c_int
         lib.shira_tree_pair_solve.restype = ctypes.c_int
         lib.shira_tree_leaf_sums.argtypes = [_P, _I32, _I64, _I64, _P, _I32, _I32, _P, _P, _D, _I32, _P, _P]
         lib.shira_tree_leaf_sums.restype = ctypes.c_int
@@ -685,14 +704,15 @@ def product_bounded(ids: np.ndarray, nleaves: np.ndarray, tree: np.ndarray, coun
 def linear_values(ids: np.ndarray, nleaves: np.ndarray, x: np.ndarray, fptr: np.ndarray, feats: np.ndarray, y: np.ndarray,
                   base_margin: float, objective: str = "reg:squarederror", eta: float = 0.1, reg_lambda: float = 0.0,
                   min_child_weight: float = 1e-3, linear_lambda: float = 0.0, weight: np.ndarray | None = None,
-                  nthread: int = 1) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+                  nthread: int = 1, curv: np.ndarray | None = None) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
     assert objective in OBJ, f"objective {objective!r}"
     ids = np.ascontiguousarray(ids)
     assert ids.ndim == 2 and ids.dtype in (np.uint8, np.uint16)
     T, n = ids.shape
     nl = np.ascontiguousarray(nleaves, dtype=np.int32)
     lmax = int(nl.max())
-    xx = np.ascontiguousarray(x, dtype=np.float64)
+    f32 = isinstance(x, np.ndarray) and x.dtype == np.float32
+    xx = np.ascontiguousarray(x, dtype=np.float32 if f32 else np.float64)
     fp = np.ascontiguousarray(fptr, dtype=np.int32)
     ft = np.ascontiguousarray(feats if len(feats) else [0], dtype=np.int32)
     assert xx.shape[0] == n and fp.shape == (T, lmax + 1)
@@ -701,11 +721,147 @@ def linear_values(ids: np.ndarray, nleaves: np.ndarray, x: np.ndarray, fptr: np.
     w = None if weight is None else np.ascontiguousarray(weight, dtype=np.float32)
     pr = np.full(n, np.float32(base_margin), dtype=np.float32)
     leaf, const, coeff = np.zeros((T, lmax), dtype=np.float32), np.zeros((T, lmax)), np.zeros(ft.size)
-    _check(_lib().shira_tree_linear_values(_ptr(ids), ids.dtype.itemsize, n, _ptr(nl), T, lmax, _ptr(xx), xx.shape[1],
+    if curv is not None:
+        assert f32 and w is None and objective == "reg:squarederror", "kept sums: squared error, no weights, float32 x"
+        assert curv.shape == (T, lmax, 2 + (kmax + 1) ** 2) and curv.dtype == np.float64 and curv.flags.c_contiguous
+        _check(_lib().shira_tree_linear_values_curv_f32(
+            _ptr(ids), ids.dtype.itemsize, n, _ptr(nl), T, lmax, _ptr(xx), xx.shape[1], _ptr(fp), _ptr(ft), kmax,
+            _ptr(yy), float(eta), float(reg_lambda), float(min_child_weight), float(linear_lambda), int(nthread),
+            _ptr(curv), _ptr(pr), _ptr(leaf), _ptr(const), _ptr(coeff)), "shira_tree_linear_values_curv_f32")
+        return leaf, const, coeff, pr
+    entry = _lib().shira_tree_linear_values_f32 if f32 else _lib().shira_tree_linear_values
+    _check(entry(_ptr(ids), ids.dtype.itemsize, n, _ptr(nl), T, lmax, _ptr(xx), xx.shape[1],
                                            _ptr(fp), _ptr(ft), kmax, _ptr(yy), _ptr(w), OBJ[objective], float(eta),
                                            float(reg_lambda), float(min_child_weight), float(linear_lambda), int(nthread),
                                            _ptr(pr), _ptr(leaf), _ptr(const), _ptr(coeff)), "shira_tree_linear_values")
     return leaf, const, coeff, pr
+
+
+PLANE_MAX_FEATS, PLANE_MAX_REGIONS = 63, 64
+
+
+def _plane_x(x: np.ndarray) -> np.ndarray:
+    assert isinstance(x, np.ndarray) and x.ndim == 2 and x.dtype == np.float32 and x.flags.c_contiguous, \
+        "region planes read float32 C-order rows as they are (no copy is made here)"
+    return x
+
+
+def plane_feats(x: np.ndarray, nthread: int = 1) -> np.ndarray:
+    x = _plane_x(x)
+    ok = np.zeros(x.shape[1], dtype=np.uint8)
+    _check(_lib().shira_plane_feats_f32(_ptr(x), x.shape[0], x.shape[1], int(nthread), _ptr(ok)), "shira_plane_feats_f32")
+    return np.flatnonzero(ok).astype(np.int32)
+
+
+def plane_regions(x: np.ndarray, y: np.ndarray, feats: np.ndarray, step: int = 1, max_regions: int = 8,
+                  min_gain: float = 0.005, min_rows: int = 2000, linear_lambda: float = 0.0,
+                  weight: np.ndarray | None = None, nthread: int = 1) -> tuple[np.ndarray, np.ndarray] | None:
+    x = _plane_x(x)
+    yy = np.ascontiguousarray(y, dtype=np.float32)
+    ft = np.ascontiguousarray(feats, dtype=np.int32)
+    w = None if weight is None else np.ascontiguousarray(weight, dtype=np.float32)
+    assert yy.shape == (x.shape[0],) and 1 <= ft.size <= PLANE_MAX_FEATS and 1 <= max_regions <= PLANE_MAX_REGIONS
+    nodes = np.zeros((max(1, max_regions - 1), 3), dtype=np.int32)
+    thr = np.zeros(max(1, max_regions - 1), dtype=np.float64)
+    r = ctypes.c_int32(0)
+    rc = _lib().shira_plane_regions_f32(_ptr(x), _ptr(yy), _ptr(w), x.shape[0], x.shape[1], int(step), _ptr(ft), int(ft.size),
+                                        int(max_regions), float(min_gain), int(min_rows), float(linear_lambda),
+                                        int(nthread), _ptr(nodes), _ptr(thr), ctypes.byref(r))
+    if rc == 2:
+        return None
+    _check(rc, "shira_plane_regions_f32")
+    return np.ascontiguousarray(nodes[:r.value - 1]), np.ascontiguousarray(thr[:r.value - 1])
+
+
+def plane_fit(x: np.ndarray, y: np.ndarray, feats: np.ndarray, nodes: np.ndarray, thr: np.ndarray,
+              linear_lambda: float = 0.0, weight: np.ndarray | None = None, nthread: int = 1,
+              rest: bool = True) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray | None] | None:
+    x = _plane_x(x)
+    yy = np.ascontiguousarray(y, dtype=np.float32)
+    ft = np.ascontiguousarray(feats, dtype=np.int32)
+    w = None if weight is None else np.ascontiguousarray(weight, dtype=np.float32)
+    nd = np.ascontiguousarray(nodes, dtype=np.int32).reshape(-1, 3)
+    th = np.ascontiguousarray(thr, dtype=np.float64)
+    R = nd.shape[0] + 1
+    assert yy.shape == (x.shape[0],) and th.shape == (R - 1,) and 1 <= ft.size <= PLANE_MAX_FEATS
+    coef, mean, rows = np.zeros((R, ft.size + 1)), np.zeros(R), np.zeros(R, dtype=np.int64)
+    out = np.empty(x.shape[0], dtype=np.float32) if rest else None
+    rc = _lib().shira_plane_fit_f32(_ptr(x), _ptr(yy), _ptr(w), x.shape[0], x.shape[1], _ptr(ft), int(ft.size),
+                                    _ptr(nd) if R > 1 else None, _ptr(th) if R > 1 else None, R, float(linear_lambda),
+                                    int(nthread), _ptr(coef), _ptr(mean), _ptr(rows), _ptr(out), None)
+    if rc == 2:
+        return None
+    _check(rc, "shira_plane_fit_f32")
+    return coef, mean, rows, out
+
+
+def plane_apply(x: np.ndarray, feats: np.ndarray, nodes: np.ndarray, thr: np.ndarray, coef: np.ndarray,
+                nthread: int = 1) -> np.ndarray:
+    x = _plane_x(x)
+    ft = np.ascontiguousarray(feats, dtype=np.int32)
+    nd = np.ascontiguousarray(nodes, dtype=np.int32).reshape(-1, 3)
+    th = np.ascontiguousarray(thr, dtype=np.float64)
+    cf = np.ascontiguousarray(coef, dtype=np.float64)
+    R = nd.shape[0] + 1
+    assert cf.shape == (R, ft.size + 1) and th.shape == (R - 1,)
+    out = np.empty(x.shape[0], dtype=np.float64)
+    _check(_lib().shira_plane_apply_f32(_ptr(x), x.shape[0], x.shape[1], _ptr(ft), int(ft.size),
+                                        _ptr(nd) if R > 1 else None, _ptr(th) if R > 1 else None, R, _ptr(cf),
+                                        int(nthread), _ptr(out)), "shira_plane_apply_f32")
+    return out
+
+
+LINEAR_CURV_MAX_BYTES = 256 << 20
+
+
+def linear_curv_new(nleaves: np.ndarray, fptr: np.ndarray) -> np.ndarray | None:
+    T, lmax = int(len(nleaves)), int(np.max(nleaves))
+    k1 = int(np.diff(np.asarray(fptr), axis=1).max()) + 1
+    assert T >= 1 and lmax >= 1 and k1 >= 1
+    if T * lmax * (2 + k1 * k1) * 8 > LINEAR_CURV_MAX_BYTES:
+        return None
+    return np.zeros((T, lmax, 2 + k1 * k1), dtype=np.float64)
+
+
+def linear_curv_add(curv: np.ndarray, ids: np.ndarray, lo: int, hi: int, nleaves: np.ndarray, x: np.ndarray,
+                    fptr: np.ndarray, feats: np.ndarray, nthread: int = 1) -> None:
+    assert ids.ndim == 2 and ids.dtype in (np.uint8, np.uint16) and ids.flags.c_contiguous
+    assert isinstance(x, np.ndarray) and x.dtype == np.float32 and x.flags.c_contiguous and x.shape[0] == ids.shape[1]
+    T, n = ids.shape
+    nl = np.ascontiguousarray(nleaves, dtype=np.int32)
+    lmax = int(nl.max())
+    fp = np.ascontiguousarray(fptr, dtype=np.int32)
+    ft = np.ascontiguousarray(feats if len(feats) else [0], dtype=np.int32)
+    kmax = int(np.diff(fp, axis=1).max())
+    assert 0 <= lo <= hi <= n and fp.shape == (T, lmax + 1) and curv.shape == (T, lmax, 2 + (kmax + 1) ** 2)
+    assert curv.dtype == np.float64 and curv.flags.c_contiguous
+    _check(_lib().shira_tree_linear_curv_f32(_ptr(ids), ids.dtype.itemsize, n, int(lo), int(hi), _ptr(nl), T, lmax, _ptr(x),
+                                             x.shape[1], _ptr(fp), _ptr(ft), kmax, int(nthread), _ptr(curv)),
+           "shira_tree_linear_curv_f32")
+
+
+def linear_rows(ids: np.ndarray, nleaves: np.ndarray, x: np.ndarray, fptr: np.ndarray, feats: np.ndarray, leaf: np.ndarray,
+                const: np.ndarray, coeff: np.ndarray, base_margin: float, nthread: int = 1) -> np.ndarray:
+    ids = np.ascontiguousarray(ids)
+    assert ids.ndim == 2 and ids.dtype in (np.uint8, np.uint16)
+    T, m = ids.shape
+    nl = np.ascontiguousarray(nleaves, dtype=np.int32)
+    lmax = int(nl.max())
+    xx = np.ascontiguousarray(x, dtype=np.float32)
+    fp = np.ascontiguousarray(fptr, dtype=np.int32)
+    ft = np.ascontiguousarray(feats if len(feats) else [0], dtype=np.int32)
+    lf = np.ascontiguousarray(leaf, dtype=np.float32)
+    cs = np.ascontiguousarray(const, dtype=np.float64)
+    cf = np.ascontiguousarray(coeff, dtype=np.float64)
+    assert xx.shape[0] == m and fp.shape == (T, lmax + 1) and lf.shape == (T, lmax) and cs.shape == (T, lmax)
+    if len(feats) == 0:
+        cf = np.zeros(1)
+    assert cf.shape == ft.shape and nl.shape == (T,)
+    out = np.empty(m, dtype=np.float64)
+    _check(_lib().shira_tree_linear_rows_f32(_ptr(ids), ids.dtype.itemsize, m, _ptr(nl), T, lmax, _ptr(xx), xx.shape[1],
+                                             _ptr(fp), _ptr(ft), int(ft.size), _ptr(lf), _ptr(cs), _ptr(cf),
+                                             float(base_margin), int(nthread), _ptr(out)), "shira_tree_linear_rows_f32")
+    return out
 
 
 def pair_solve(tables: tuple, nleaves: np.ndarray, base_margin: float, eta: float = 0.3, reg_lambda: float = 1.0,
@@ -722,7 +878,7 @@ def pair_solve(tables: tuple, nleaves: np.ndarray, base_margin: float, eta: floa
 
 def leaf_sums(ids_all: np.ndarray, lo: int, hi: int, nleaves: np.ndarray, y: np.ndarray, sums: tuple,
               sign: float = 1.0, weight: np.ndarray | None = None, nthread: int = 1) -> None:
-    assert ids_all.ndim == 2 and ids_all.flags.c_contiguous and ids_all.dtype in (np.uint8, np.uint16)
+    assert ids_all.ndim == 2 and ids_all.flags.c_contiguous and ids_all.dtype in (np.uint8, np.uint16, np.uint32)
     T, N_all = ids_all.shape
     assert 0 <= lo <= hi <= N_all and sign in (1.0, -1.0)
     if hi == lo:

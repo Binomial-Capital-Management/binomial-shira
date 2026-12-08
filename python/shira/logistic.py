@@ -12,6 +12,12 @@ _SIG = ([_P, _P, _P, ctypes.c_int64, ctypes.c_int32, ctypes.c_double, ctypes.c_i
 _DONE: list[bool] = []
 
 
+def _exact_switch() -> bool:
+    import os
+
+    return os.environ.get("SHIRA_XGB_MODE", "").strip().lower() == "ordinary"
+
+
 def _l() -> ctypes.CDLL:
     h = lib()
     if not _DONE:
@@ -97,6 +103,8 @@ def fit_logistic_multi_lbfgs_fused(x: np.ndarray, y: np.ndarray, w: np.ndarray, 
                                    start: np.ndarray | None = None) -> dict:
     h = _l()
     h.shira_logreg_multi_lbfgs_fused.argtypes, h.shira_logreg_multi_lbfgs_fused.restype = _SIG_MULTI_FUSED
+    h.shira_logreg_fast_exp.argtypes, h.shira_logreg_fast_exp.restype = [ctypes.c_int32], ctypes.c_int
+    h.shira_logreg_fast_exp(0 if _exact_switch() else 1)
     x = f64(x)
     n, p = x.shape
     y, w = f64(y, (n,)), f64(w, (n,))

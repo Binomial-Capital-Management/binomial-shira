@@ -33,6 +33,7 @@ class LazyTrees(Sequence):
         self.cover: np.ndarray | None = None
         self.gain: np.ndarray | None = None
         self.bw: np.ndarray | None = None
+        self.cat: np.ndarray | None = None
         self._built: dict[int, list[Node]] = {}
 
     def __len__(self) -> int:
@@ -45,6 +46,8 @@ class LazyTrees(Sequence):
                 out.cover, out.gain = self.cover[i], self.gain[i]
             if self.bw is not None:
                 out.bw = self.bw[i]
+            if self.cat is not None:
+                out.cat = self.cat[i]
             return out
         i = int(i)
         if not -len(self) <= i < len(self):
@@ -77,12 +80,20 @@ class ShiraModel:
     trees: Sequence = field(default_factory=list)
     num_class: int = 1
     objective_json: dict | None = None
+    base_vec: np.ndarray | None = None
+    num_parallel: int = 1
+    is_cat: np.ndarray | None = None
+
+    @property
+    def tpr(self) -> int:
+        return self.num_class * self.num_parallel
 
     def head(self, n_rounds: int) -> ShiraModel:
-        k = n_rounds * self.num_class
+        k = n_rounds * self.tpr
         assert 0 <= k <= len(self.trees) and self.num_class >= 1
         return ShiraModel(self.objective, self.base_score, self.base_margin, self.num_feature,
-                          self.ip, self.cuts, self.trees[:k], self.num_class, self.objective_json)
+                          self.ip, self.cuts, self.trees[:k], self.num_class, self.objective_json, self.base_vec,
+                          self.num_parallel, self.is_cat)
 
     def codes(self, x: np.ndarray, clamp: bool = False) -> np.ndarray:
         assert x.ndim == 2 and x.shape[1] == self.num_feature, f"expected {self.num_feature} features"
@@ -184,15 +195,39 @@ def _tree_json(tree: list[Node], sm: ShiraModel, tid: int) -> dict:
                            "size_leaf_vector": "1"}}
 
 
+def _cat_nodes(nd: np.ndarray, cat: np.ndarray | None, sm: ShiraModel, tid: int) -> tuple:
+    n = nd.shape[0]
+    f = nd[:, 0].astype(np.int64)
+    is_c = np.zeros(n, dtype=bool) if sm.is_cat is None else (f >= 0) & (np.asarray(sm.is_cat)[np.maximum(f, 0)] == 1)
+    cnodes = np.flatnonzero(is_c).astype(np.int64)
+    e = np.zeros(0, dtype=np.int64)
+    if cnodes.size == 0:
+        return is_c, is_c.astype(np.int64), e, cnodes, e, e
+    assert cat is not None, f"tree {tid}: categorical node without category bits"
+    bits = np.unpackbits(np.ascontiguousarray(cat[cnodes], dtype="<u4").view(np.uint8), axis=1, bitorder="little")
+    row, b = np.nonzero(bits)
+    width = (sm.ip[f[cnodes] + 1] - sm.ip[f[cnodes]]).astype(np.int64)
+    sizes = np.bincount(row, minlength=cnodes.size).astype(np.int64)
+    assert bool(np.all(sizes > 0)) and bool(np.all(b < width[row])), f"tree {tid}: category bits"
+    cats = np.asarray(sm.cuts, dtype=F32)[sm.ip[f[cnodes]][row] + b].astype(np.int64)
+    segs = np.concatenate([[0], np.cumsum(sizes)[:-1]]).astype(np.int64)
+    return is_c, is_c.astype(np.int64), cats, cnodes, segs, sizes
+
+
+CAT_COND = float(np.float32(np.finfo(np.float32).smallest_subnormal))
+
+
 def _tree_json_arrays(nd: np.ndarray, lf: np.ndarray, sm: ShiraModel, tid: int, cover: np.ndarray | None = None,
-                      gain: np.ndarray | None = None, bw: np.ndarray | None = None) -> dict:
+                      gain: np.ndarray | None = None, bw: np.ndarray | None = None, cat: np.ndarray | None = None) -> dict:
     n = nd.shape[0]
     f, cut, d, lc, rc = (nd[:, j].astype(np.int64) for j in range(5))
     is_leaf = f < 0
     fi = np.where(is_leaf, 0, f)
     width = sm.ip[fi + 1] - sm.ip[fi]
-    assert 0 < n <= MAX_NODES and bool(np.all(is_leaf | ((cut >= 0) & (cut < width)))), f"tree {tid}: cut range"
-    cond = np.where(is_leaf, lf, sm.cuts[sm.ip[fi] + np.where(is_leaf, 0, cut)]).astype(np.float64)
+    is_c, stype, cats, cnodes, csegs, csizes = _cat_nodes(nd, cat, sm, tid)
+    assert 0 < n <= MAX_NODES and bool(np.all(is_leaf | is_c | ((cut >= 0) & (cut < width)))), f"tree {tid}: cut range"
+    cond = np.where(is_leaf, lf, sm.cuts[sm.ip[fi] + np.where(is_leaf | is_c, 0, cut)]).astype(np.float64)
+    cond = np.where(is_c, CAT_COND, cond)
     parents = np.full(n, NO_PARENT, dtype=np.int64)
     idx = np.flatnonzero(~is_leaf)
     parents[lc[idx]] = idx
@@ -200,13 +235,13 @@ def _tree_json_arrays(nd: np.ndarray, lf: np.ndarray, sm: ShiraModel, tid: int, 
     assert parents[0] == NO_PARENT and bool(np.all(parents[1:] != NO_PARENT)), f"tree {tid}: not one tree"
     zeros = [0.0] * n
     bwv = np.where(is_leaf, lf, F32(0)) if bw is None else np.asarray(bw, F32)
-    return {"base_weights": bwv.astype(np.float64).tolist(), "categories": [],
-            "categories_nodes": [], "categories_segments": [], "categories_sizes": [],
+    return {"base_weights": bwv.astype(np.float64).tolist(), "categories": cats.tolist(),
+            "categories_nodes": cnodes.tolist(), "categories_segments": csegs.tolist(), "categories_sizes": csizes.tolist(),
             "default_left": np.where(is_leaf, 0, d == 1).astype(np.int64).tolist(), "id": tid,
             "left_children": np.where(is_leaf, -1, lc).tolist(),
             "loss_changes": zeros if gain is None else np.where(is_leaf, 0.0, gain.astype(np.float64)).tolist(),
             "parents": parents.tolist(), "right_children": np.where(is_leaf, -1, rc).tolist(),
-            "split_conditions": cond.tolist(), "split_indices": fi.tolist(), "split_type": [0] * n,
+            "split_conditions": cond.tolist(), "split_indices": fi.tolist(), "split_type": stype.tolist(),
             "sum_hessian": zeros if cover is None else cover.astype(np.float64).tolist(),
             "tree_param": {"num_deleted": "0", "num_feature": str(sm.num_feature), "num_nodes": str(n),
                            "size_leaf_vector": "1"}}
@@ -219,7 +254,8 @@ def _trees_json(sm: ShiraModel, k: int) -> list[dict]:
         return [_tree_json_arrays(lt.nodes[t, :int(lt.count[t])], lt.leaf[t, :int(lt.count[t])], sm, t,
                                   lt.cover[t, :int(lt.count[t])] if stats else None,
                                   lt.gain[t, :int(lt.count[t])] if stats else None,
-                                  None if lt.bw is None else lt.bw[t, :int(lt.count[t])])
+                                  None if lt.bw is None else lt.bw[t, :int(lt.count[t])],
+                                  None if lt.cat is None else lt.cat[t, :int(lt.count[t])])
                 for t in range(k)]
     return [_tree_json(sm.trees[t], sm, t) for t in range(k)]
 
@@ -232,13 +268,17 @@ def to_dict(sm: ShiraModel, n_trees: int | None = None) -> dict:
     assert 0 <= k <= min(len(sm.trees), MAX_TREES) and k % C == 0
     trees = _trees_json(sm, k)
     gbm = {"model": {"cats": {"enc": [], "feature_segments": [], "sorted_idx": []},
-                     "gbtree_model_param": {"num_parallel_tree": "1", "num_trees": str(k)},
-                     "iteration_indptr": list(range(0, k + 1, C)), "tree_info": [t % C for t in range(k)],
+                     "gbtree_model_param": {"num_parallel_tree": str(sm.num_parallel), "num_trees": str(k)},
+                     "iteration_indptr": list(range(0, k + 1, sm.tpr)),
+                     "tree_info": [(t // sm.num_parallel) % C for t in range(k)],
                      "trees": trees}, "name": "gbtree"}
-    base = ",".join([repr(float(F32(sm.base_score)))] * C)
+    vals = [float(F32(v)) for v in sm.base_vec] if sm.base_vec is not None else [float(F32(sm.base_score))] * C
+    assert len(vals) == C
+    base = ",".join(repr(v) for v in vals)
     lmp = {"base_score": f"[{base}]", "boost_from_average": "1", "num_class": str(C) if C > 1 else "0",
            "num_feature": str(sm.num_feature), "num_target": "1"}
-    learner = {"attributes": {}, "feature_names": [], "feature_types": [], "gradient_booster": gbm,
+    ftypes = [] if sm.is_cat is None else ["c" if int(c) else "float" for c in sm.is_cat]
+    learner = {"attributes": {}, "feature_names": [], "feature_types": ftypes, "gradient_booster": gbm,
                "learner_model_param": lmp, "objective": obj}
     return {"learner": learner, "version": VERSION}
 
@@ -315,14 +355,16 @@ def _ubj(doc: dict) -> bytes:
 
 
 def _tree_ubj_arrays(nd: np.ndarray, lf: np.ndarray, sm: ShiraModel, tid: int, cover: np.ndarray | None = None,
-                     gain: np.ndarray | None = None, bw: np.ndarray | None = None) -> dict:
+                     gain: np.ndarray | None = None, bw: np.ndarray | None = None, cat: np.ndarray | None = None) -> dict:
     n = nd.shape[0]
     f, cut, d, lc, rc = (nd[:, j].astype(np.int64) for j in range(5))
     is_leaf = f < 0
     fi = np.where(is_leaf, 0, f)
     width = sm.ip[fi + 1] - sm.ip[fi]
-    assert 0 < n <= MAX_NODES and bool(np.all(is_leaf | ((cut >= 0) & (cut < width)))), f"tree {tid}: cut range"
-    cond = np.where(is_leaf, lf, sm.cuts[sm.ip[fi] + np.where(is_leaf, 0, cut)]).astype(F32)
+    is_c, stype, cats, cnodes, csegs, csizes = _cat_nodes(nd, cat, sm, tid)
+    assert 0 < n <= MAX_NODES and bool(np.all(is_leaf | is_c | ((cut >= 0) & (cut < width)))), f"tree {tid}: cut range"
+    cond = np.where(is_leaf, lf, sm.cuts[sm.ip[fi] + np.where(is_leaf | is_c, 0, cut)]).astype(F32)
+    cond = np.where(is_c, F32(CAT_COND), cond).astype(F32)
     parents = np.full(n, NO_PARENT, dtype=np.int64)
     idx = np.flatnonzero(~is_leaf)
     parents[lc[idx]] = idx
@@ -330,14 +372,16 @@ def _tree_ubj_arrays(nd: np.ndarray, lf: np.ndarray, sm: ShiraModel, tid: int, c
     assert parents[0] == NO_PARENT and bool(np.all(parents[1:] != NO_PARENT)), f"tree {tid}: not one tree"
     zf, e32, e64 = np.zeros(n, F32), np.zeros(0, np.int32), np.zeros(0, np.int64)
     bwv = np.where(is_leaf, lf, F32(0)) if bw is None else np.asarray(bw, F32)
-    return {"base_weights": _Typed("d", bwv), "categories": _Typed("l", e32),
-            "categories_nodes": _Typed("l", e32), "categories_segments": _Typed("L", e64),
-            "categories_sizes": _Typed("L", e64), "default_left": _Typed("U", np.where(is_leaf, 0, d == 1)),
+    return {"base_weights": _Typed("d", bwv), "categories": _Typed("l", cats.astype(np.int32) if cats.size else e32),
+            "categories_nodes": _Typed("l", cnodes.astype(np.int32) if cnodes.size else e32),
+            "categories_segments": _Typed("L", csegs if csegs.size else e64),
+            "categories_sizes": _Typed("L", csizes if csizes.size else e64),
+            "default_left": _Typed("U", np.where(is_leaf, 0, d == 1)),
             "id": tid, "left_children": _Typed("l", np.where(is_leaf, -1, lc)),
             "loss_changes": _Typed("d", zf if gain is None else np.where(is_leaf, F32(0), gain).astype(F32)),
             "parents": _Typed("l", parents), "right_children": _Typed("l", np.where(is_leaf, -1, rc)),
             "split_conditions": _Typed("d", cond), "split_indices": _Typed("l", fi),
-            "split_type": _Typed("U", np.zeros(n, np.uint8)),
+            "split_type": _Typed("U", stype.astype(np.uint8)),
             "sum_hessian": _Typed("d", zf if cover is None else np.asarray(cover, F32)),
             "tree_param": {"num_deleted": "0", "num_feature": str(sm.num_feature), "num_nodes": str(n),
                            "size_leaf_vector": "1"}}
@@ -393,10 +437,19 @@ def to_ubj(sm: ShiraModel, n_trees: int | None = None) -> bytes | None:
     k = len(lt) if n_trees is None else n_trees
     assert 0 <= k <= min(len(lt), MAX_TREES) and k % C == 0
     model = doc["learner"]["gradient_booster"]["model"]
-    model["trees"] = _RawUBJ(trees_ubj(sm, k))
+    if sm.is_cat is not None:
+        stats = lt.cover is not None and lt.gain is not None
+        model["trees"] = [_tree_ubj_arrays(lt.nodes[t, :int(lt.count[t])], lt.leaf[t, :int(lt.count[t])], sm, t,
+                                           lt.cover[t, :int(lt.count[t])] if stats else None,
+                                           lt.gain[t, :int(lt.count[t])] if stats else None,
+                                           None if lt.bw is None else lt.bw[t, :int(lt.count[t])],
+                                           None if lt.cat is None else lt.cat[t, :int(lt.count[t])])
+                          for t in range(k)]
+    else:
+        model["trees"] = _RawUBJ(trees_ubj(sm, k))
     model["gbtree_model_param"]["num_trees"] = str(k)
-    model["iteration_indptr"] = list(range(0, k + 1, C))
-    model["tree_info"] = [t % C for t in range(k)]
+    model["iteration_indptr"] = list(range(0, k + 1, sm.tpr))
+    model["tree_info"] = [(t // sm.num_parallel) % C for t in range(k)]
     model["cats"] = {"enc": [], "feature_segments": _Typed("l", np.zeros(0, np.int32)),
                      "sorted_idx": _Typed("l", np.zeros(0, np.int32))}
     return _ubj(doc)

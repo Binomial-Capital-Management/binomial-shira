@@ -132,6 +132,10 @@ def _lib_x() -> ctypes.CDLL:
         lib.shira_skx_pre_new.restype = ctypes.c_int
         lib.shira_skx_pre_new.argtypes = [ctypes.POINTER(_P), _P, _I64, _I64, ctypes.c_int32]
         lib.shira_skx_pre_free.restype, lib.shira_skx_pre_free.argtypes = None, [_P]
+        lib.shira_skx_pre_from_idx.restype = ctypes.c_int
+        lib.shira_skx_pre_from_idx.argtypes = [ctypes.POINTER(_P), _P, _P, _I64, _P, ctypes.c_int32]
+        lib.shira_skx_pre_lists.restype = ctypes.c_int
+        lib.shira_skx_pre_lists.argtypes = [_P, _I64, _I64, _P, _P]
         lib._skx_ready = True
     return lib
 

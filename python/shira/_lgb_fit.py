@@ -437,6 +437,8 @@ def fit_folds(q: dict[str, Any], rs: Resolved, x: np.ndarray, y: np.ndarray, fol
     if cfg["hist"] == "auto" and cfg["omp_threads"] > 1:
         rw = [1 if auto_rowwise(int(x.shape[1]), int(b) - int(a)) else 0 for a, b in folds]
         prep["rowwise"] = np.asarray(rw, dtype=np.uint8)
+    if cfg.get("linear"):
+        prep["lraw"] = np.ascontiguousarray(x, dtype=np.float32)
     try:
         res = lgb_cpp.train(prep, y, int(rounds), threads=threads,
                             trees_out=True, weight=weight,
@@ -466,8 +468,27 @@ def fit_folds(q: dict[str, Any], rs: Resolved, x: np.ndarray, y: np.ndarray, fol
                 raise Unsupported("a DART round dropped more trees than its record holds")
             fm.leaf0 = res["leaf0"][k]
             fm.drops = [res["drop_idx"][k, r, :int(dn[r])].tolist() for r in range(int(rounds))]
+    if res.get("linear") is not None:
+        for k, fm in enumerate(out):
+            fm.linear = linear_pack(res["linear"], k)
     _order_report(out, prep.get("_order_counts"), rounds * n_c, bool(order_exact))
     return out
+
+
+def linear_pack(lin: dict, k: int) -> tuple:
+    const, nf = lin["lconst"][k], lin["lnf"][k]
+    T, L = nf.shape
+    assert const.shape == (T, L) and int(nf.min()) >= 0
+    fptr = np.zeros((T, L + 1), dtype=np.int32)
+    fptr[:, 1:] = np.cumsum(nf, axis=1)
+    base = np.concatenate([[0], np.cumsum(fptr[:, -1])[:-1]]).astype(np.int32)
+    fptr += base[:, None]
+    keep = np.arange(lin["lfeat"].shape[3])[None, None, :] < nf[:, :, None]
+    feats = lin["lfeat"][k][keep].astype(np.int32)
+    coef = lin["lcoef"][k][keep].astype(np.float64)
+    assert feats.size == int(fptr[-1, -1])
+    return (np.ascontiguousarray(const, dtype=np.float64), fptr, feats if feats.size else np.zeros(1, np.int32),
+            coef if coef.size else np.zeros(1))
 
 
 def _order_report(out: list[FoldModel], counts: np.ndarray | None, n_trees: int, exact: bool) -> None:

@@ -81,6 +81,18 @@ def intercept(objective: str, y: np.ndarray, w: np.ndarray | None, threads: int 
     return F32(out[0])
 
 
+def multi_intercept(y: np.ndarray, w: np.ndarray | None, num_class: int, threads: int) -> np.ndarray:
+    assert y.dtype == F32 and y.ndim == 1 and y.size > 0 and num_class >= 2 and threads >= 1
+    assert w is None or (w.dtype == F32 and w.shape == y.shape)
+    out = np.zeros(num_class, dtype=F32)
+    ya = np.ascontiguousarray(y, dtype=F32)
+    wa = None if w is None else np.ascontiguousarray(w, dtype=F32)
+    _check(_lib().shira_xgb_multi_intercept(ya.ctypes.data, None if wa is None else wa.ctypes.data, ya.size,
+                                            int(num_class), int(threads), 0, out.ctypes.data), "shira_xgb_multi_intercept")
+    assert np.all(np.isfinite(out))
+    return out
+
+
 def cuts(x: np.ndarray, max_bin: int, threads: int = 1) -> tuple[np.ndarray, np.ndarray]:
     ptrs, vals, mins = binning_cpp.xgb_cuts(x, int(max_bin), max(1, int(threads)))
     ip, cv = binning_cpp.quantile_cut_layout(ptrs, vals, mins)
@@ -100,20 +112,23 @@ def codes(x: np.ndarray, ip: np.ndarray, cv: np.ndarray, threads: int = 1) -> np
 
 def _trees(out: dict) -> LazyTrees:
     count = out["count"][0]
-    trained = int(out["rounds"][0]) * int(out["num_class"]) if "rounds" in out else count.size
+    trained = int(out["rounds"][0]) * int(out.get("trees_per_round", out["num_class"])) if "rounds" in out else count.size
     assert 0 < trained <= count.size and bool(np.all(count[:trained] > 0))
     lt = LazyTrees(out["nodes"][0, :trained], out["leaf"][0, :trained], count[:trained])
     if "cover" in out:
         lt.cover, lt.gain = out["cover"][0, :trained], out["gain"][0, :trained]
     if "bw" in out:
         lt.bw = out["bw"][0, :trained]
+    if "cat" in out:
+        lt.cat = out["cat"][0, :trained]
     return lt
 
 
 def engine_es(params: dict, cd: np.ndarray, ip: np.ndarray, y: np.ndarray, rounds: int,
               weight: np.ndarray | None, evals: tuple | None, esr: int,
-              grad_fn=None, group_ptr: np.ndarray | None = None) -> tuple[LazyTrees, int, np.ndarray | None]:
-    nbf = np.diff(ip) - 1
+              grad_fn=None, group_ptr: np.ndarray | None = None, cat_features: list | None = None,
+              nbf: np.ndarray | None = None) -> tuple[LazyTrees, int, np.ndarray | None]:
+    nbf = np.diff(ip) - 1 if nbf is None else np.asarray(nbf)
     assert nbf.size == cd.shape[1] and rounds >= 1
     threads = max(1, min(64, int(params.get("nthread", os.cpu_count() or 1))))
     if "nthread" not in params:
@@ -128,10 +143,12 @@ def engine_es(params: dict, cd: np.ndarray, ip: np.ndarray, y: np.ndarray, round
         threads = _threads.explicit_threads(threads)
     out = xgb_cpp.train(params, cd, nbf, y, [(0, cd.shape[0])], int(rounds), threads=threads, weight=weight,
                         evals=evals, early_stopping_rounds=int(esr), grad_fn=grad_fn,
-                        group_ptr=group_ptr)
+                        group_ptr=group_ptr,
+                        cat_features=cat_features)
     trees = _trees(out)
-    n_rounds = len(trees) // int(out["num_class"])
-    assert n_rounds * int(out["num_class"]) == len(trees)
+    tpr = int(out.get("trees_per_round", out["num_class"]))
+    n_rounds = len(trees) // tpr
+    assert n_rounds * tpr == len(trees)
     hist = np.array(out["eval"][0, :n_rounds]) if evals is not None else None
     return trees, n_rounds, hist
 

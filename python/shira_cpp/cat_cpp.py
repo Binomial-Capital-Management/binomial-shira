@@ -31,7 +31,9 @@ SUPPORTED = {"iterations", "depth", "learning_rate", "l2_leaf_reg", "loss_functi
              "logging_level", "nan_mode", "random_score_type", "bagging_temperature", "subsample", "mvs_reg",
              "sampling_frequency", "permutation_count", "fold_len_multiplier", "fold_permutation_block",
              "one_hot_max_size", "max_ctr_complexity",
-             "shira_fit_quantization"}
+             "shira_fit_quantization",
+             "shira_lr_folds",
+             "rsm"}
 REQUIRED = {"score_function": None, "boosting_type": None, "bootstrap_type": None,
             "boost_from_average": None, "leaf_estimation_iterations": 1, "leaf_estimation_method": None}
 SCORE_FUNCTIONS = {"L2": 0, "Cosine": 1}
@@ -52,6 +54,8 @@ class FoldModel:
     leaves: list = field(default_factory=list)
     scores: list = field(default_factory=list)
     bundles: list = field(default_factory=list)
+    leaf_weights: list | None = None
+    learn: np.ndarray | None = None
 
 
 def _lib() -> ctypes.CDLL:
@@ -62,6 +66,8 @@ def _lib() -> ctypes.CDLL:
         lib.shira_train_cat_ex.restype = ctypes.c_int
         lib.shira_train_cat_ex.argtypes = [_P, _I64, _I32, _I32, _P, _P, _P, _P, _I32, _P, _P, _P, _P, _P, _P, _P,
                                            _I32, _I32, _P, _P, _P, _P, _P]
+        lib.shira_train_cat_ex2.restype = ctypes.c_int
+        lib.shira_train_cat_ex2.argtypes = lib.shira_train_cat_ex.argtypes + [_P, _P, _I32]
         lib.shira_cat_code_counts.restype = ctypes.c_int
         lib.shira_cat_code_counts.argtypes = [_P, _I64, _I32, _I32, _P, _P, _I32, _I64, ctypes.c_uint64, _I32,
                                               _P, _P]
@@ -139,6 +145,9 @@ def check_params(params: dict) -> dict:
     perm_block = int(params.get("fold_permutation_block", 0) or 0)
     assert perm_block >= 0
     assert LOSSES[loss] not in (2, 3) or (boosting == "Plain" and bt == "No"), "multiclass: Plain, bootstrap No only"
+    rsm = float(np.float32(params.get("rsm", 1.0)))
+    assert 0.0 < rsm <= 1.0, "rsm must be in (0, 1]"
+    assert rsm == 1.0 or LOSSES[loss] not in (2, 3), "rsm below 1 with MultiClass / MultiClassOneVsAll is not supported"
     assert LOSSES[loss] < 4 or boosting == "Plain", f"{loss} with Ordered boosting is not supported"
     sf = params["score_function"]
     assert sf in SCORE_FUNCTIONS, f"score_function {sf} not supported"
@@ -163,7 +172,10 @@ def check_params(params: dict) -> dict:
             "score_type": SCORE_TYPES[st], "boot": BOOTSTRAPS[bt], "subsample": sub, "bag_temp": bag,
             "mvs_reg": float("nan") if mvs is None else float(np.float32(mvs)),
             "ordered": boosting == "Ordered", "perm_count": perm_count, "fold_mult": fold_mult,
-            "perm_block": perm_block, "raw_quant": params.get("shira_fit_quantization", False) is True}
+            "perm_block": perm_block, "raw_quant": params.get("shira_fit_quantization", False) is True,
+            "rsm": rsm,
+            "lr_fold": (None if params.get("shira_lr_folds") is None
+                        else [float(np.float32(v)) for v in params["shira_lr_folds"]])}
 
 
 def start_value(y32: np.ndarray, w32: np.ndarray | None, loss_spec: str = "RMSE") -> float:
@@ -209,16 +221,21 @@ def parse_loss(spec: str) -> tuple[str, dict]:
 
 
 def option_vectors(cfg: dict):
+    lrf = cfg.get("lr_fold")
+    rsm = float(cfg.get("rsm", 1.0))
     if (cfg["rs"] == 0.0 and cfg["boot"] == 0 and not cfg["ordered"] and cfg.get("nclass", 1) == 1
-            and cfg["loss"] < 4 and not cfg["shuffle"] and not cfg.get("cosine") and not cfg.get("bfa")):
+            and cfg["loss"] < 4 and not cfg["shuffle"] and not cfg.get("cosine") and not cfg.get("bfa")
+            and lrf is None and rsm >= 1.0):
         return None, None
-    oi = np.array([16, 8, cfg["seed"] & (2**63 - 1), cfg["score_type"], cfg["boot"], 0, int(cfg["ordered"]),
+    tail = ([1 if lrf is not None else 0] if (lrf is not None or rsm < 1.0) else []) + ([1] if rsm < 1.0 else [])
+    oi = np.array([16 + len(tail), 8 + (0 if lrf is None else len(lrf)) + (1 if rsm < 1.0 else 0), cfg["seed"] & (2**63 - 1), cfg["score_type"], cfg["boot"], 0, int(cfg["ordered"]),
                    cfg["perm_count"], cfg["perm_block"], cfg.get("nclass", 1), int(cfg["shuffle"]),
                    int(cfg.get("ctr", 0)), int(cfg["mcc"] or 1),
                    int(bool(cfg.get("cosine"))), int(bool(cfg.get("bfa"))),
-                   int(bool(cfg.get("raw_quant")))], dtype=np.int64)
+                   int(bool(cfg.get("raw_quant")))] + tail, dtype=np.int64)
     od = np.array([cfg["rs"], cfg["bag_temp"], cfg["subsample"], cfg["mvs_reg"], cfg["fold_mult"], cfg["qa"],
-                   cfg["qd"], cfg["vp"]], dtype=np.float64)
+                   cfg["qd"], cfg["vp"]] + (lrf or []) + ([rsm] if rsm < 1.0 else []), dtype=np.float64)
+    assert oi[1] == od.size
     return oi, od
 
 
@@ -722,9 +739,12 @@ def train(x: np.ndarray, y: np.ndarray, folds: list, params: dict, threads: int 
     cfg["nclass"] = nc
     lut, nbkt, pack, borders, C, bundles = quantize_folds(codes, uniq, lo, hi, cfg, threads,
                                                           np.asarray(x, dtype=np.float32))
+    assert cfg["lr_fold"] is None or (len(cfg["lr_fold"]) == K and min(cfg["lr_fold"]) > 0.0), "one learning rate per fold"
     rec_d = np.array([cfg["l2"], cfg["lr"]], dtype=np.float64)
     rec_i = np.array([D, cfg["loss"]], dtype=np.int64)
     ctr_check(cfg, pack, w32)
+    assert cfg["lr_fold"] is None or not (cfg["ordered"] or cfg["ctr"]), (
+        "per-fold learning rates: Plain boosting without CTR features only (Ordered / CTR body-tail updates take one rate)")
     ctr_ordered_check(cfg, pack, nbkt, np.asarray(x).shape[1])
     opt_i, opt_d = option_vectors(cfg)
     out_pred = np.zeros(int((hi - lo).sum()) * nc, dtype=np.float64)
@@ -732,14 +752,20 @@ def train(x: np.ndarray, y: np.ndarray, folds: list, params: dict, threads: int 
     o_leaf = np.zeros((K, R, nc << D), dtype=np.float64) if trees_out else None
     o_score = np.zeros((K, R, D), dtype=np.float64) if trees_out else None
     o_depth = np.zeros((K, R), dtype=np.int32)
-    rc = _lib().shira_train_cat_ex(codes.ctypes.data, n, F, C, y32.ctypes.data, _ptr(w32), lo.ctypes.data,
+    o_lw = np.full((K, R, 1 << D), np.nan) if trees_out else None
+    o_lh = np.full((K, R), np.nan) if trees_out else None
+    rc = _lib().shira_train_cat_ex2(codes.ctypes.data, n, F, C, y32.ctypes.data, _ptr(w32), lo.ctypes.data,
                                    hi.ctypes.data, K, lut.ctypes.data, nbkt.ctypes.data, pack.ctypes.data,
                                    rec_d.ctypes.data, rec_i.ctypes.data, _ptr(opt_i), _ptr(opt_d), R,
                                    threads,
                                    out_pred.ctypes.data, _ptr(o_split), _ptr(o_leaf), _ptr(o_score),
-                                   o_depth.ctypes.data)
+                                   o_depth.ctypes.data, _ptr(o_lw), _ptr(o_lh), int(threads))
     assert rc == 0, f"shira_train_cat_ex returned {rc} (-2 bad weights, -3 histogram memory over the cap)"
     res = _unpack(out_pred, lo, hi, borders, o_split, o_leaf, o_score, o_depth, nc, nbkt, np.asarray(x).shape[1])
+    for k, fm in enumerate(res):
+        lw = [o_lw[k, r, :1 << int(o_depth[k, r])].copy() for r in range(R)] if o_lw is not None else None
+        fm.leaf_weights = lw if lw is not None and not any(np.isnan(v).any() for v in lw) else None
+        fm.learn = o_lh[k].copy() if o_lh is not None and not np.isnan(o_lh[k]).any() else None
     for fm, bp in zip(res, bundles):
         fm.bundles = bp
     ctr_splits(res, pack, F, np.asarray(x).shape[1], nc)
@@ -801,6 +827,7 @@ def ctr_check(cfg: dict, pack: np.ndarray, w32) -> None:
         assert not cfg["ctr_ok"] or not cfg["shuffle"], "categorical features without CTRs: RMSE or Logloss only"
         return
     assert cfg["mcc"] is not None and 1 <= int(cfg["mcc"]) <= 4, "CTR features: set max_ctr_complexity in 1..4"
+    assert cfg.get("rsm", 1.0) == 1.0, "CTR features with rsm below 1 are not supported"
     if int(cfg["mcc"]) > 1:
         assert cfg["plain_basic"] and cfg["boot"] == 0, "CTR combinations: Plain boosting, bootstrap No, RMSE / Logloss only"
         assert cfg["rs"] == 0.0, "CTR combinations: random_strength 0 only"
@@ -875,7 +902,7 @@ def catboost_trees(model, n_float: int = 0) -> tuple[list, list]:
                        ((ctr_of[int(s["split_index"])], float(np.float32(s["border"])))
                         if s["split_type"] == "OnlineCtr" else
                         (n_float + int(s["cat_feature_index"]), float(s["value"])))
-                       for s in t["splits"]])
+                       for s in (t["splits"] or [])])
         leaves.append(np.array(t["leaf_values"], dtype=np.float64))
     return splits, leaves
 

@@ -99,7 +99,7 @@ SUPPORTED: dict[str, Callable[[Any], bool]] = {
     "num_class": _int_in(2, 10_000),
     "tree_method": _is("hist", "auto"),
     "grow_policy": _is("depthwise", "lossguide"),
-    "max_depth": _int_in(0, 12),
+    "max_depth": _int_in(0, 16),
     "max_leaves": _int_in(0, 1 << 16),
     "eta": _num(0.0, math.inf, lo_open=True),
     "lambda": _num(0.0, math.inf, lo_open=True),
@@ -123,14 +123,15 @@ SUPPORTED: dict[str, Callable[[Any], bool]] = {
     "debug_synchronize": _anything,
     "_shira_etas": _anything, "_shira_base_margin": _anything,
     "_shira_start_margin": _anything, "_shira_eval_start_margin": _anything,
-    "booster": _is("gbtree"), "device": _is("cpu"), "num_parallel_tree": _is(1),
+    "_shira_class_base": _anything,
+    "booster": _is("gbtree"), "device": _is("cpu"), "num_parallel_tree": _int_in(1, 1024),
     "scale_pos_weight": _num(0.0, 3.0e38, lo_open=True),
-    "sampling_method": _is("uniform"),
+    "sampling_method": _is("uniform", "gradient_based"),
     "multi_strategy": _is("one_output_per_tree"), "seed_per_iteration": _is(False, 0),
 }
 NO_ENGINE_KEYS = ("verbosity", "validate_parameters", "disable_default_eval_metric", "max_cat_to_onehot",
-                  "max_cat_threshold", "booster", "device", "num_parallel_tree", "scale_pos_weight",
-                  "sampling_method", "multi_strategy", "seed_per_iteration", "tree_method")
+                  "max_cat_threshold", "booster", "device", "scale_pos_weight",
+                  "multi_strategy", "seed_per_iteration", "tree_method")
 
 
 def normalize_params(params: Any) -> tuple[dict[str, Any], list[str], str | None]:
@@ -223,7 +224,7 @@ def why_not(params: Any) -> str | None:
     return reason
 
 
-DEEP_HIST_BYTES = 1073741824.0
+DEEP_HIST_BYTES = 8.0 * 1073741824.0
 MULTI_NO_BASE = "multi:* without base_score: XGBoost fits one intercept per class, the engine takes one"
 
 
@@ -257,7 +258,7 @@ def _combo_reason(p: dict[str, Any]) -> str | None:
         return f"{obj} base_score outside (0, 1)"
     lossguide = p.get("grow_policy", "depthwise") == "lossguide"
     if not lossguide and (int(p.get("max_leaves", 0)) != 0 or int(p.get("max_depth", 6)) == 0):
-        return "depthwise growth needs max_leaves 0 and max_depth 1..12"
+        return "depthwise growth needs max_leaves 0 and max_depth 1..16"
     if lossguide and int(p.get("max_leaves", 0)) == 0 and int(p.get("max_depth", 6)) == 0:
         return "lossguide with no max_leaves and no max_depth (unbounded tree)"
     if float(p.get("subsample", 1.0)) < 1.0 and "nthread" not in p:
@@ -305,11 +306,13 @@ _LAZY_NONE = ("weight", "base_margin", "feature_names", "feature_types", "ref", 
 _LAZY_KEYS = frozenset(_LAZY_NONE + ("missing", "silent", "nthread", "max_bin", "enable_categorical", "data_split_mode"))
 
 
-def _pandas_matrix(data: Any) -> tuple[np.ndarray, tuple[Any, Any]] | None:
+def _pandas_matrix(data: Any, cat: bool = False) -> tuple[np.ndarray, tuple[Any, Any]] | None:
     from xgboost import data as _xd
 
     if not _xd._is_pandas_df(data) or data.shape[0] < 1 or data.shape[1] < 1:
         return None
+    if cat:
+        return _pandas_cat_matrix(data)
     if not all(isinstance(t, np.dtype) and t.kind == "f" and t.itemsize in (4, 8) for t in data.dtypes):
         return None
     names, types = _xd.pandas_feature_info(data, None, None, None, False)
@@ -318,18 +321,44 @@ def _pandas_matrix(data: Any) -> tuple[np.ndarray, tuple[Any, Any]] | None:
     return mat, (names, types)
 
 
+def _pandas_cat_matrix(data: Any) -> tuple[np.ndarray, tuple[Any, Any]] | None:
+    from xgboost import data as _xd
+
+    kinds = [str(t) == "category" or (isinstance(t, np.dtype) and t.kind == "f" and t.itemsize in (4, 8))
+             for t in data.dtypes]
+    if not all(kinds) or not any(str(t) == "category" for t in data.dtypes):
+        return None
+    names, types = _xd.pandas_feature_info(data, None, None, None, True)
+    out = np.empty(data.shape, dtype=F32)
+    for j, c in enumerate(data.columns):
+        col = data[c]
+        if str(col.dtype) == "category":
+            codes = col.cat.codes.to_numpy().astype(F32)
+            codes[codes < 0] = np.nan
+            out[:, j] = codes
+        else:
+            out[:, j] = col.to_numpy(dtype=F32)
+    assert len(names) == out.shape[1] and sum(t == "c" for t in types) >= 1
+    return out, (names, types)
+
+
 def _lazy_inputs(data: Any, label: Any, kw: dict[str, Any]) -> tuple[Any, np.ndarray, Any, Any] | None:
     if version_reason() is not None:
         return None
     info = None
+    cat = bool(kw.get("enable_categorical", False))
     if sampled_cuts() and not isinstance(data, np.ndarray):
-        pm = _pandas_matrix(data)
+        pm = _pandas_matrix(data, cat)
         if pm is None:
             return None
         data, info = pm
+    elif cat:
+        return None
     if not (isinstance(data, np.ndarray) and data.ndim == 2 and data.shape[0] >= 1 and data.shape[1] >= 1):
         return None
-    if set(kw) - _LAZY_KEYS or any(kw.get(k) is not None for k in _LAZY_NONE) or kw.get("enable_categorical", False):
+    if set(kw) - _LAZY_KEYS or any(kw.get(k) is not None for k in _LAZY_NONE):
+        return None
+    if cat and (info is None or "c" not in info[1]):
         return None
     miss, nt, mb = kw.get("missing"), kw.get("nthread"), kw.get("max_bin")
     if miss is not None and not (isinstance(miss, float) and math.isnan(miss)):
@@ -472,7 +501,19 @@ class QuantileDMatrix(_core.QuantileDMatrix):
     def get_categories(self, export_to_arrow: bool = False) -> Any:
         if not self._lazy() or export_to_arrow:
             return super().get_categories(export_to_arrow)
+        if self._lz_is_cat() is not None:
+            tiny = self.__dict__.get("_lz_tiny")
+            if tiny is None:
+                tiny = _core.DMatrix(self.__dict__["_lz"][0].iloc[:1], enable_categorical=True, nthread=1)
+                self.__dict__["_lz_tiny"] = tiny
+            return tiny.get_categories(export_to_arrow)
         return _core.Categories((ctypes.c_void_p(), lambda: None), None)
+
+    def _lz_is_cat(self) -> np.ndarray | None:
+        fi = self.__dict__.get("_lz_fi")
+        if fi is None or "c" not in fi[1]:
+            return None
+        return np.array([t == "c" for t in fi[1]], dtype=bool)
 
     def get_quantile_cut(self) -> tuple[np.ndarray, np.ndarray]:
         if not self._lazy():
@@ -495,6 +536,11 @@ class QuantileDMatrix(_core.QuantileDMatrix):
                 if self._shira_x is None:
                     raise _Unroutable(str(self._shira_why))
                 self._lz_cut = _fit.cuts(self._shira_x, int(self.max_bin or 256), nt)
+            isc = self._lz_is_cat()
+            if isc is not None:
+                assert self._shira_x is not None
+                ip0, cv0 = self._lz_cut
+                self._lz_cut = _cat_cuts(np.asarray(ip0, dtype=np.int64), np.asarray(cv0, dtype=F32), self._shira_x, isc)
         ip, cv = self._lz_cut
         return ip.copy(), cv.copy()
 
@@ -520,11 +566,14 @@ def sampled_cuts() -> bool:
     return os.environ.get("SHIRA_XGB_CUTS", "").strip().lower() != "stock"
 
 
-def _data_reason(dm: Any, name: str, groups_ok: bool = False, margin_ok: bool = False) -> str | None:
+def _data_reason(dm: Any, name: str, groups_ok: bool = False, margin_ok: bool = False,
+                 cat_ok: bool = False) -> str | None:
     if not isinstance(dm, (DMatrix, QuantileDMatrix)):
         return f"{name} was not built with shira.xgboost.DMatrix / QuantileDMatrix"
     lazy64 = dm.__dict__.get("_sx_lazy64") is not None
-    if not lazy64 and dm._shira_x is None:
+    if cat_ok and _is_cat(dm) and _cat_raw(dm) is None:
+        return f"{name}: categorical features in a matrix SHIRA cannot read as category codes"
+    if not lazy64 and dm._shira_x is None and not (cat_ok and _is_cat(dm)):
         return f"{name}: {dm._shira_why}"
     infos = (("base_margin", "base_margin"), ("label_lower_bound", "label bounds"),
              ("feature_weights", "feature_weights"))[1 if margin_ok else 0:]
@@ -533,7 +582,7 @@ def _data_reason(dm: Any, name: str, groups_ok: bool = False, margin_ok: bool = 
             return f"{name}: {what}"
     if dm.get_uint_info("group_ptr").size > 0 and not groups_ok:
         return f"{name}: query groups"
-    if dm.feature_types is not None and any(t == "c" for t in dm.feature_types):
+    if dm.feature_types is not None and any(t == "c" for t in dm.feature_types) and not cat_ok:
         return f"{name}: categorical features"
     y = dm.get_label()
     if y.size != dm.num_row() or not np.isfinite(y).all():
@@ -541,7 +590,7 @@ def _data_reason(dm: Any, name: str, groups_ok: bool = False, margin_ok: bool = 
     w = dm.get_weight()
     if w.size and (w.size != dm.num_row() or not np.isfinite(w).all()):
         return f"{name}: weights not one finite value per row"
-    if not lazy64:
+    if not lazy64 and dm._shira_x is not None:
         assert dm._shira_x.shape == (dm.num_row(), dm.num_col()), "raw matrix matches the DMatrix"
         assert dm._shira_x.dtype == F32
     return None
@@ -562,9 +611,14 @@ def _call_reason(params: Any, dtrain: Any, rounds: int, evals: list, extra: dict
     if not 1 <= int(rounds) <= MAX_ROUNDS:
         return f"num_boost_round {rounds}"
     rank = str(normalize_params(params)[0].get("objective", "")).startswith("rank:")
-    reason = _data_reason(dtrain, "dtrain", groups_ok=not rank)
+    cat = _is_cat(dtrain)
+    if cat and any(_is_cat(dm) != cat or _cat_raw(dm) is None for dm, _ in evals):
+        return "categorical features with an eval set SHIRA cannot read as category codes"
+    if cat and (rank or normalize_params(params)[0].get("multi_strategy", "one_output_per_tree") != "one_output_per_tree"):
+        return "categorical features with rank:* or multi_output_tree"
+    reason = _data_reason(dtrain, "dtrain", groups_ok=not rank, cat_ok=cat)
     for dm, name in evals:
-        reason = reason or _data_reason(dm, f"eval set {name!r}")
+        reason = reason or _data_reason(dm, f"eval set {name!r}", cat_ok=cat)
         if not reason and dm.num_col() != dtrain.num_col():
             reason = f"eval set {name!r} feature count differs"
         if not reason and isinstance(dm, _core._RefMixIn) and dm.ref is not weakref.ref(dtrain) and dm is not dtrain:
@@ -634,7 +688,21 @@ def _abs_intercept(y: np.ndarray, w: np.ndarray | None, threads: int) -> Any:
     return F32(lv[0, 0])
 
 
-def _cuts_and_base(p: dict[str, Any], dtrain: Any, y: np.ndarray, w: np.ndarray | None) -> tuple:
+def _cat_cuts(ip: np.ndarray, cv: np.ndarray, x: np.ndarray, is_cat: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    segs = []
+    for j in range(is_cat.size):
+        if is_cat[j]:
+            col = x[:, j]
+            top = int(np.nanmax(col)) if bool(np.any(~np.isnan(col))) else 0
+            segs.append(np.arange(top + 1, dtype=F32))
+        else:
+            segs.append(np.asarray(cv[int(ip[j]):int(ip[j + 1])], dtype=F32))
+    nip = np.concatenate([[0], np.cumsum([s_.size for s_ in segs])]).astype(np.int64)
+    return nip, np.concatenate(segs).astype(F32)
+
+
+def _cuts_and_base(p: dict[str, Any], dtrain: Any, y: np.ndarray, w: np.ndarray | None,
+                   x: np.ndarray | None = None, is_cat: np.ndarray | None = None) -> tuple:
     obj = p.get("objective", "reg:squarederror")
     is_qdm = isinstance(dtrain, _core.QuantileDMatrix)
     nt = _call_threads(p)
@@ -642,12 +710,17 @@ def _cuts_and_base(p: dict[str, Any], dtrain: Any, y: np.ndarray, w: np.ndarray 
     if is_qdm:
         ip, cv = dtrain.get_quantile_cut()
     elif w is None:
-        ip, cv = _fit.cuts(dtrain._shira_x, int(p.get("max_bin", 256)), nt)
+        ip, cv = _fit.cuts(dtrain._shira_x if x is None else x, int(p.get("max_bin", 256)), nt)
+        if is_cat is not None:
+            ip, cv = _cat_cuts(np.asarray(ip, dtype=np.int64), np.asarray(cv, dtype=F32), x, is_cat)
     spw_rule = _spw(p) != 1.0 and obj in SPW_OBJ
     base = F32(p["base_score"]) if "base_score" in p else None if spw_rule else _fit.intercept(
         obj, y, w, nt, float(p.get("huber_slope", 1.0)))
     if base is None and "base_score" not in p and obj == "reg:absoluteerror":
         base = _abs_intercept(y, w, nt)
+    if ip is not None and base is None and spw_rule:
+        dz = _core.DMatrix(np.zeros((y.size, 1), dtype=F32), label=y, weight=w, nthread=nt)
+        base = F32(_xgb_probe(p, dz))
     if ip is None or base is None:
         base_str = _xgb_probe(p, dtrain)
         base = F32(base_str) if base is None else base
@@ -670,14 +743,21 @@ def _prepare(p: dict[str, Any], dtrain: Any) -> tuple[SimpleNamespace | None, st
     w = np.ascontiguousarray(w, dtype=F32) if w.size else None
     if w is not None and not float(w.sum(dtype=np.float64)) > 0.0:
         return None, "sample weights do not sum to a positive number (stock decides)"
+    xc = is_cat = None
+    if _is_cat(dtrain):
+        xc = _cat_raw(dtrain)
+        if xc is None:
+            return None, "dtrain: categorical features SHIRA cannot read as category codes"
+        xc = np.ascontiguousarray(xc, dtype=F32)
+        is_cat = np.array([1 if t == "c" else 0 for t in dtrain.feature_types], dtype=np.uint8)
     try:
-        ip, cv, base = _cuts_and_base(p, dtrain, y, w)
+        ip, cv, base = _cuts_and_base(p, dtrain, y, w, xc, is_cat)
     except _Unroutable as e:
         return None, f"dtrain: {e}"
     slots = int(ip[-1]) + int(ip.size - 1)
     depth = int(p.get("max_depth", 6))
     if p.get("grow_policy", "depthwise") != "lossguide" and depth > 10 and (
-            2.0 ** (depth - 1) * slots * 32.0 > DEEP_HIST_BYTES):
+            min(2.0 ** (depth - 1), y.size / 2.0 + 1.0) * slots * 32.0 > DEEP_HIST_BYTES):
         return None, (f"max_depth {depth} on {slots} histogram bins: the level histograms would pass "
                       f"{DEEP_HIST_BYTES / 2**30:.0f} GiB")
     bins_max = int(np.diff(ip).max()) if ip.size > 1 else 0
@@ -692,10 +772,25 @@ def _prepare(p: dict[str, Any], dtrain: Any) -> tuple[SimpleNamespace | None, st
         if C != 1:
             return None, f"base_score {base!r}: engine margin != XGBoost's {margin!r}"
         p["_shira_base_margin"] = float(F32(margin))
-    sm = export.ShiraModel(obj, base, margin, nf, ip, cv, [], C, obj_json)
+    sm = export.ShiraModel(obj, base, margin, nf, ip, cv, [], C, obj_json,
+                           num_parallel=int(p.get("num_parallel_tree", 1)))
     pre = dtrain.__dict__.get("_lz_codes") if is_qdm else None
-    codes = pre if pre is not None else _fit.codes(dtrain._shira_x, ip, cv, _call_threads(p))
+    if pre is not None and is_cat is not None and pre.dtype != np.uint16:
+        pre = None
+    codes = pre if pre is not None else _fit.codes(dtrain._shira_x if xc is None else xc, ip, cv, _call_threads(p))
     run = SimpleNamespace(sm=sm, codes=codes, y=y, w=_spw_weights(p, y, w))
+    run.cat, run.nbf = None, None
+    if is_cat is not None:
+        from shira_cpp import xgb_cpp
+
+        codes = np.array(codes, dtype=np.uint16, copy=True)
+        nbf = (np.diff(ip) - 1).astype(np.int32)
+        for j in np.flatnonzero(is_cat).tolist():
+            cl = np.asarray(cv[int(ip[j]):int(ip[j + 1])], dtype=F32)
+            codes[:, j] = xgb_cpp.cat_codes(cl, xc[:, j])
+            nbf[j] = cl.size
+        run.codes, run.cat, run.nbf = codes, np.flatnonzero(is_cat).tolist(), nbf
+        sm.is_cat = is_cat
     return run, None
 
 
@@ -717,6 +812,8 @@ def _engine_es(p: dict[str, Any], evals: list, kw: dict[str, Any]) -> int:
     if not esr or not evals or kw.get("maximize") or custom_es:
         return 0
     if p.get("objective") == "survival:cox":
+        return 0
+    if int(p.get("num_parallel_tree", 1)) > 1:
         return 0
     assert int(esr) > 0
     return int(esr)
@@ -760,6 +857,11 @@ def _adaptive_engine_on(p: dict[str, Any], rows: int, features: int) -> bool:
 def _first_read_reason(p: dict[str, Any], run: SimpleNamespace, esr: int) -> str | None:
     from shira_cpp import product_cpp
 
+    if getattr(run, "cat", None):
+        if int(np.max(np.asarray(run.nbf)[run.cat])) > KCAT_CODES - 1 or run.codes.dtype != np.uint16:
+            return f"a categorical feature with more than {KCAT_CODES - 1} categories (the exact engine)"
+        if _mono_vector(p, int(run.codes.shape[1])) is not None:
+            return "monotone constraints with categorical features (the exact engine)"
     fixed = _engine_rows(p, int(run.codes.shape[1]), int(run.codes.shape[0]))
     if fixed is not None and run.codes.shape[0] <= fixed:
         return ""
@@ -768,6 +870,11 @@ def _first_read_reason(p: dict[str, Any], run: SimpleNamespace, esr: int) -> str
                 "(the ordinary fit; SHIRA_XGB_FIRST_READ_ROWS=<m> fixes the sample)")
     if esr and fixed is None:
         return "early stopping with the automatic sample choice (SHIRA_XGB_MODE=first_read_auto; the fixed sample takes it)"
+    if run.sm.num_parallel != 1 and (run.sm.num_class != 1 or run.sm.objective not in product_cpp.OBJ
+                                     or _pget(p, ("alpha", "reg_alpha"), 0.0) != 0.0
+                                     or _mono_vector(p, int(run.codes.shape[1])) is not None):
+        return ("num_parallel_tree > 1 with multi-class, an objective outside the product, reg_alpha or monotone "
+                "constraints (the parallel product takes the plain single-output rule)")
     if run.sm.num_class != 1:
         why = _multi_reason(p, run, fixed, esr)
         if why:
@@ -838,8 +945,9 @@ def _first_read_values(p: dict[str, Any], run: SimpleNamespace, ids: np.ndarray,
     mds = _pget(p, ("max_delta_step",), 0.7 if obj == "count:poisson" else 0.0)
     obj_a = _pget(p, ("huber_slope",), 1.0) if obj == "reg:pseudohubererror" else _pget(p, ("tweedie_variance_power",), 1.5)
     sel = (lambda a: a) if rows is None else (lambda a: None if a is None else np.ascontiguousarray(a[rows]))
+    cbase = p.get("_shira_class_base", run.sm.base_margin)
     if run.sm.num_class > 1 and _pget(p, ("alpha", "reg_alpha"), 0.0) != 0.0:
-        leaf, _ = product_cpp.product_softmax_reg(ids, nl, run.sm.num_class, sel(run.y), run.sm.base_margin,
+        leaf, _ = product_cpp.product_softmax_reg(ids, nl, run.sm.num_class, sel(run.y), cbase,
                                                   eta=_pget(p, ("eta", "learning_rate"), 0.3),
                                                   reg_lambda=_pget(p, ("lambda", "reg_lambda"), 1.0),
                                                   reg_alpha=_pget(p, ("alpha", "reg_alpha"), 0.0),
@@ -847,11 +955,20 @@ def _first_read_values(p: dict[str, Any], run: SimpleNamespace, ids: np.ndarray,
                                                   max_delta_step=mds, weight=sel(run.w), nthread=_call_threads(p))
         return leaf
     if run.sm.num_class > 1:
-        leaf, _ = product_cpp.product_softmax(ids, nl, run.sm.num_class, sel(run.y), run.sm.base_margin,
+        leaf, _ = product_cpp.product_softmax(ids, nl, run.sm.num_class, sel(run.y), cbase,
                                               eta=_pget(p, ("eta", "learning_rate"), 0.3),
                                               reg_lambda=_pget(p, ("lambda", "reg_lambda"), 1.0),
                                               min_child_weight=_pget(p, ("min_child_weight",), 1.0), max_delta_step=mds,
                                               weight=sel(run.w), nthread=_call_threads(p))
+        return leaf
+    if run.sm.num_parallel > 1:
+        P = run.sm.num_parallel
+        leaf, _ = product_cpp.product_parallel(ids, nl, sel(run.y), run.sm.base_margin, obj, P,
+                                               eta=float(F32(_pget(p, ("eta", "learning_rate"), 0.3)) / F32(P)),
+                                               reg_lambda=_pget(p, ("lambda", "reg_lambda"), 1.0),
+                                               min_child_weight=_pget(p, ("min_child_weight",), 1.0), max_delta_step=mds,
+                                               weight=sel(run.w), obj_a=obj_a, obj_mds=_pget(p, ("max_delta_step",), 0.7),
+                                               nthread=_call_threads(p))
         return leaf
     alpha = _pget(p, ("alpha", "reg_alpha"), 0.0)
     if alpha != 0.0:
@@ -945,6 +1062,8 @@ def _corr_reason(p: dict[str, Any], run: SimpleNamespace) -> str | None:
 
     if run.sm.num_class != 1:
         return "a multi-output objective"
+    if run.sm.num_parallel != 1:
+        return "num_parallel_tree > 1 (the sweeps re-solve one tree a round)"
     if run.sm.objective not in product_cpp.CORR_OBJ:
         return f"objective {run.sm.objective!r} (squared error and logistic so far)"
     if _pget(p, ("alpha", "reg_alpha"), 0.0) != 0.0:
@@ -1018,9 +1137,58 @@ def _fr_es_reason(evals: list, kw: dict[str, Any]) -> str | None:
     return None
 
 
-def _leaf_pass(p: dict[str, Any], codes: np.ndarray, trees: Any, th: int) -> tuple[np.ndarray, np.ndarray]:
+def _cat_leaf_table(trees: Any, run: SimpleNamespace) -> tuple[np.ndarray, np.ndarray]:
+    nodes = np.array(trees.nodes, dtype=np.int32, copy=True)
+    is_cat = np.asarray(run.sm.is_cat) == 1
+    maxn = nodes.shape[1]
+    f = nodes[:, :, 0]
+    live = np.arange(maxn)[None, :] < np.asarray(trees.count)[:, None]
+    sel = live & (f >= 0) & is_cat[np.maximum(f, 0)]
+    ti, vi = np.nonzero(sel)
+    k = ti.size
+    if k == 0:
+        return nodes, np.zeros(9, dtype=np.uint32)
+    assert trees.cat is not None, "categorical nodes without category bits"
+    right = np.unpackbits(np.ascontiguousarray(trees.cat[ti, vi], dtype="<u4").view(np.uint8), axis=1, bitorder="little")
+    assert not np.any(right[:, KCAT_CODES - 1:]), "a category above 286 in a node"
+    left = np.ones((k, KCAT_CODES), dtype=bool)
+    w = min(right.shape[1], KCAT_CODES - 1)
+    left[:, 1:1 + w] = right[:, :w] == 0
+    left[:, 0] = nodes[ti, vi, 2] == 1
+    words = np.packbits(left, axis=1, bitorder="little").view("<u4").astype(np.uint32)
+    assert words.shape == (k, 9)
+    nodes[ti, vi, 1] = 9 * (1 + np.arange(k, dtype=np.int32))
+    nodes[ti, vi, 2] = 2
+    return nodes, np.ascontiguousarray(np.concatenate([np.zeros((1, 9), np.uint32), words]).reshape(-1))
+
+
+def _sm_leaf_ids(sm: export.ShiraModel, x: np.ndarray, th: int, clamp: bool) -> tuple[np.ndarray, np.ndarray]:
     from shira_cpp import product_cpp
 
+    codes = sm.codes(x, clamp=clamp)
+    if sm.is_cat is None:
+        return product_cpp.leaf_ids(codes, sm.trees.nodes, sm.trees.count, nthread=th)
+    codes = np.array(codes, dtype=np.uint16, copy=True)
+    for j in np.flatnonzero(np.asarray(sm.is_cat) == 1).tolist():
+        col = np.asarray(x[:, j], dtype=F32)
+        nan = np.isnan(col)
+        v = np.where(nan, 0.0, col)
+        assert np.all(v >= 0) and np.all(v <= KCAT_CODES - 2) and np.all(v == np.floor(v)), \
+            f"feature {j}: categories must be whole numbers 0 .. {KCAT_CODES - 2}"
+        codes[:, j] = np.where(nan, 0, v.astype(np.int64) + 1)
+    nodes, tab = _cat_leaf_table(sm.trees, SimpleNamespace(sm=sm))
+    return product_cpp.leaf_ids_cat(codes, nodes, sm.trees.count, tab, nthread=th)
+
+
+def _leaf_pass(p: dict[str, Any], codes: np.ndarray, trees: Any, th: int, run: SimpleNamespace | None = None,
+               plain: bool = False) -> tuple[np.ndarray, np.ndarray]:
+    from shira_cpp import product_cpp
+
+    if run is not None and getattr(run, "cat", None):
+        nodes, tab = _cat_leaf_table(trees, run)
+        return product_cpp.leaf_ids_cat(codes, nodes, trees.count, tab, nthread=th)
+    if plain:
+        return product_cpp.leaf_ids(codes, trees.nodes, trees.count, nthread=th)
     env = os.environ.get("SHIRA_XGB_LEAF_LANES", "").strip()
     lim = _machine.value("xgb_leaf_lanes_min_depth", int(codes.shape[1]))
     on = env == "1" or (env != "0" and lim > 0 and p.get("grow_policy", "depthwise") != "lossguide"
@@ -1032,8 +1200,6 @@ def _leaf_pass(p: dict[str, Any], codes: np.ndarray, trees: Any, th: int) -> tup
 
 def _first_read_fit(p: dict[str, Any], q: dict[str, Any], run: SimpleNamespace, rounds: int,
                     ev: tuple | None = None, esr: int = 0) -> Any:
-    from shira_cpp import product_cpp
-
     n = int(run.codes.shape[0])
     step = max(FIRST_READ_HOLD, n // FIRST_READ_HOLD_ROWS)
     hold = np.arange(step - 1, n, step, dtype=np.int64)
@@ -1052,8 +1218,12 @@ def _first_read_fit(p: dict[str, Any], q: dict[str, Any], run: SimpleNamespace, 
         m = min(fixed, n - 1)
         rows = (n - 1) * np.arange(m, dtype=np.int64) // max(1, m - 1)
         ws = None if run.w is None else np.ascontiguousarray(run.w[rows])
-        trees, n_rounds, fr_hist = _fit.engine_es(q, np.ascontiguousarray(run.codes[rows]), run.sm.ip,
-                                                  np.ascontiguousarray(run.y[rows]), rounds, ws, ev, esr)
+        qs = q
+        if q.get("_shira_start_margin") is not None:
+            qs = dict(q, _shira_start_margin=np.ascontiguousarray(np.asarray(q["_shira_start_margin"]).reshape(n, -1)[rows]))
+        trees, n_rounds, fr_hist = _fit.engine_es(qs, np.ascontiguousarray(run.codes[rows]), run.sm.ip,
+                                                  np.ascontiguousarray(run.y[rows]), rounds, ws, ev, esr,
+                                                  cat_features=run.cat, nbf=run.nbf)
         assert (n_rounds == rounds or (esr and 1 <= n_rounds < rounds)) and isinstance(trees, export.LazyTrees)
         best = (0.0, m, trees)
         tried.append({"m": m, "fixed": True, "rounds": n_rounds})
@@ -1064,13 +1234,14 @@ def _first_read_fit(p: dict[str, Any], q: dict[str, Any], run: SimpleNamespace, 
         rows = rest_of((nr * np.arange(m, dtype=np.int64)) // m)
         ws = None if run.w is None else np.ascontiguousarray(run.w[rows])
         trees, n_rounds, _ = _fit.engine_es(q, np.ascontiguousarray(run.codes[rows]), run.sm.ip,
-                                            np.ascontiguousarray(run.y[rows]), rounds, ws, None, 0)
+                                            np.ascontiguousarray(run.y[rows]), rounds, ws, None, 0,
+                                            cat_features=run.cat, nbf=run.nbf)
         assert n_rounds == rounds and isinstance(trees, export.LazyTrees)
         k = min(nr, FIRST_READ_SCORE * m)
         srows = rest_of((nr * np.arange(k, dtype=np.int64)) // k)
-        sids, snl = product_cpp.leaf_ids(np.ascontiguousarray(codes[srows]), trees.nodes, trees.count, nthread=th)
+        sids, snl = _leaf_pass(p, np.ascontiguousarray(codes[srows]), trees, th, run, plain=True)
         leaf = _first_read_values(p, run, sids, snl, srows)
-        hids, _ = product_cpp.leaf_ids(hold_codes, trees.nodes, trees.count, nthread=th)
+        hids, _ = _leaf_pass(p, hold_codes, trees, th, run, plain=True)
         margin = run.sm.base_margin + leaf[np.arange(leaf.shape[0])[:, None], hids].astype(np.float64).sum(axis=0)
         loss = _holdback_loss(run.sm.objective, margin, run.y[hold], None if run.w is None else run.w[hold], p)
         tried.append({"m": m, "scored_rows": int(k), "holdback_loss": loss})
@@ -1083,7 +1254,7 @@ def _first_read_fit(p: dict[str, Any], q: dict[str, Any], run: SimpleNamespace, 
         m *= 2
     assert best is not None
     _, m_kept, trees = best
-    ids, nl = _leaf_pass(p, codes, trees, th)
+    ids, nl = _leaf_pass(p, codes, trees, th, run)
     mono = _mono_vector(p, int(codes.shape[1]))
     if run.sm.objective in ADAPTIVE:
         leaf = _first_read_values_adaptive(p, run, ids, nl, trees)
@@ -1103,7 +1274,7 @@ def _first_read_fit(p: dict[str, Any], q: dict[str, Any], run: SimpleNamespace, 
         LOG.info("shira.xgboost: early stopping ran on the first read's sample fit (%d stride-sample rows, %d of %d rounds, "
                  "the engine's stock-exact rule on the eval set); the history is the sample fit's (best_iteration, "
                  "best_score, evals_result); the leaf values of its trees are solved on all %d rows", m_kept,
-                 len(trees) // run.sm.num_class, rounds, n)
+                 len(trees) // run.sm.tpr, rounds, n)
     LOG.info("shira.xgboost: fitted the first-read way (SHIRA's default): tree shapes on %d stride-sample rows (%s), leaf "
              "values on all %d rows; accuracy depends on the data (feature importances, gain and cover come from the sample "
              "fit); SHIRA_XGB_MODE=ordinary turns it off", m_kept,
@@ -1126,6 +1297,8 @@ def _custom_engine_reason(params: Any, dtrain: Any, rounds: int, evals: list, kw
         return f"objective {obj} with a custom objective (one output only)"
     if int(dtrain.get_label().size) != int(dtrain.num_row()):
         return "more than one target with a custom objective"
+    if _is_cat(dtrain):
+        return "categorical features with a custom objective (the general route takes them)"
     return _call_reason(p, dtrain, rounds, [], dict(kw, obj=None))
 
 
@@ -1205,8 +1378,12 @@ def _train_shira(p: dict[str, Any], dtrain: Any, rounds: int, evals: list, kw: d
         return None, 0, reason, None
     assert run is not None
     q = _engine_params(p, run.sm.base_score)
-    esr = _engine_es(p, evals, kw)
+    esr = 0 if run.cat else _engine_es(p, evals, kw)
+    if run.cat:
+        q.update({k: p[k] for k in ("max_cat_to_onehot", "max_cat_threshold") if k in p})
     fr_why = _first_read_reason(p, run, esr) if first_read() and allow_fr else "off"
+    if fr_why is None and run.cat and _engine_es(p, evals, kw):
+        fr_why = "categorical features with early stopping (the engine's eval codes are numeric: the exact engine)"
     if fr_why is None and esr:
         fr_why = _fr_es_reason(evals, kw)
     if fr_why is None:
@@ -1225,13 +1402,20 @@ def _train_shira(p: dict[str, Any], dtrain: Any, rounds: int, evals: list, kw: d
     if first_read() and fr_why:
         LOG.info("shira.xgboost: the first-read fit does not apply to this call, the ordinary fit runs: %s", fr_why)
     ev = _eval_tuple(run, evals, _call_threads(p)) if esr else None
-    trees, n_rounds, hist = _fit.engine_es(q, run.codes, run.sm.ip, run.y, int(rounds), run.w, ev, esr)
+    trees, n_rounds, hist = _fit.engine_es(q, run.codes, run.sm.ip, run.y, int(rounds), run.w, ev, esr,
+                                           cat_features=run.cat, nbf=run.nbf)
     assert 1 <= n_rounds <= rounds and (esr or n_rounds == rounds)
     run.sm.trees = trees
     return run.sm, esr, None, hist
 
 
 class Booster(_core.Booster):
+
+    def __getstate__(self) -> dict:
+        this = super().__getstate__()
+        this.pop("_shira_engine", None)
+        this.pop("_shira_fast", None)
+        return this
 
     def __init__(self, params: Any = None, cache: Sequence[Any] | None = None, model_file: Any = None,
                  *, shira_model: export.ShiraModel | None = None) -> None:
@@ -1252,8 +1436,10 @@ class Booster(_core.Booster):
     def load_model(self, fname: Any) -> None:
         super().load_model(fname)
         self.shira_model = None
+        self.__dict__.pop("_shira_engine", None)
         if getattr(self, "_skip_import", False):
             return
+        self.__dict__["_shira_loaded"] = True
         try:
             self.shira_model = export.from_dict(json.loads(self.save_raw("json")))
         except (AssertionError, KeyError, ValueError) as e:
@@ -1266,18 +1452,29 @@ class Booster(_core.Booster):
             return None, None
         if data.get_float_info("base_margin").size > 0 or data.num_col() != sm.num_feature or sm.num_class != 1:
             return None, None
+        if sm.is_cat is not None:
+            return None, None
         a, b = int(iteration_range[0]), int(iteration_range[1])
-        if a != 0 or not 0 <= b <= len(sm.trees) or len(sm.trees) != self.num_boosted_rounds():
+        if a != 0 or not 0 <= b <= self.num_boosted_rounds() or len(sm.trees) != self.num_boosted_rounds() * sm.tpr:
             return None, None
         if not isinstance(data, _core.QuantileDMatrix) and sm.below_min_split(data._shira_x):
             return None, None
-        return data._shira_x, (b or None)
+        return data._shira_x, (b * sm.tpr or None)
 
     def predict(self, data: Any, *, output_margin: bool = False, pred_leaf: bool = False,
                 pred_contribs: bool = False, approx_contribs: bool = False, pred_interactions: bool = False,
                 validate_features: bool = True, training: bool = False, iteration_range: Any = (0, 0),
                 strict_shape: bool = False) -> np.ndarray:
+        if (pred_contribs or pred_interactions) and not (approx_contribs or pred_leaf):
+            out = _engine_shap(self, data, bool(pred_interactions), iteration_range, training, strict_shape)
+            if out is not None:
+                return out
         sm = getattr(self, "shira_model", None)
+        if sm is not None and (pred_contribs or pred_interactions) and self.__dict__.get("_shira_loaded"):
+            return _core.Booster.predict(self, data, output_margin=output_margin, pred_leaf=pred_leaf,
+                                         pred_contribs=pred_contribs, approx_contribs=approx_contribs,
+                                         pred_interactions=pred_interactions, validate_features=validate_features,
+                                         training=training, iteration_range=iteration_range, strict_shape=strict_shape)
         if sm is not None and (pred_contribs or pred_interactions):
             sb = self._stats_booster()
             if sb is None:
@@ -1326,6 +1523,245 @@ class Booster(_core.Booster):
         return sb
 
 
+    def inplace_predict(self, data: Any, iteration_range: Any = (0, 0), predict_type: str = "value",
+                        missing: Any = np.nan, validate_features: bool = True, base_margin: Any = None,
+                        strict_shape: bool = False) -> Any:
+        out = _engine_inplace(self, data, iteration_range, predict_type, missing, validate_features, base_margin,
+                              strict_shape)
+        if out is not None:
+            return out
+        return super().inplace_predict(data, iteration_range=iteration_range, predict_type=predict_type,
+                                       missing=missing, validate_features=validate_features,
+                                       base_margin=base_margin, strict_shape=strict_shape)
+
+
+_ENGINE_OBJ = export.IDENTITY_LINK | export.SIGMOID_LINK
+_ENGINE_MULTI = frozenset({"multi:softprob", "multi:softmax"})
+
+
+VEC_MIN_ROWS = 64
+
+
+def _engine_threads() -> int:
+    return max(1, len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else (os.cpu_count() or 1))
+
+
+def _engine_build(bst: Any, b: int) -> Any:
+    from shira_cpp import outputs_cpp
+    doc = json.loads(bst.save_raw("json"))
+    learner = doc["learner"]
+    gb, mp = learner["gradient_booster"], learner["learner_model_param"]
+    obj = learner["objective"]["name"]
+    if gb.get("name") != "gbtree":
+        return f"booster {gb.get('name')} (dart / gblinear)"
+    C = max(1, int(mp.get("num_class", "0")))
+    if int(mp.get("num_target", "1")) != 1 or not (obj in _ENGINE_OBJ and C == 1 or obj in _ENGINE_MULTI and C > 1):
+        return f"objective {obj} / multi-output"
+    if any(ft == "c" for ft in (learner.get("feature_types") or [])):
+        return "categorical features"
+    model = gb["model"]
+    trees, tpr = model["trees"], max(1, int(model["gbtree_model_param"].get("num_parallel_tree", "1")))
+    k = len(trees) if b == 0 else b * tpr * C
+    if not 0 < k <= len(trees):
+        return f"iteration range of {b} rounds"
+    nf = int(mp["num_feature"])
+    raw = []
+    for t in trees[:k]:
+        if any(int(v) != 0 for v in t.get("split_type", [])):
+            return "categorical splits"
+        lc, rc = np.asarray(t["left_children"], np.int32), np.asarray(t["right_children"], np.int32)
+        leaf = lc < 0
+        cond = np.asarray(t["split_conditions"], dtype=F32).astype(np.float64)
+        raw.append(outputs_cpp.RawTree(np.where(leaf, -1, np.asarray(t["split_indices"], np.int32)).astype(np.int32),
+                                       np.where(leaf, 0.0, cond), np.asarray(t["default_left"], np.int32),
+                                       np.maximum(lc, 0), np.maximum(rc, 0), np.where(leaf, cond, 0.0)))
+    if C == 1:
+        base = export._doc_base_margin(doc, nf)
+        vec = _vec_handle(bst, raw, nf, base)
+        group = None
+    else:
+        group = np.asarray(model["tree_info"][:k], np.int32)
+        base = _doc_base_margins(doc, nf, C)
+        vec = [_vec_handle(bst, [raw[i] for i in np.flatnonzero(group == c).tolist()], nf, base[c]) for c in range(C)]
+        vec = None if any(v is None for v in vec) else (vec[0][0], [v[1] for v in vec])
+    cols = None
+    if vec is None:
+        raw, nf2, cols = _split_wide(raw, nf)
+        nf = nf2
+    fr = (outputs_cpp.build(raw, nf, 0, 0, 0, base=float(base)) if C == 1 else
+          outputs_cpp.build(raw, nf, 0, 0, 0, base=np.asarray(base, np.float64), group=group, n_groups=C))
+    fr.in_f32 = True
+    return fr, obj, vec, cols
+
+
+def _doc_base_margins(doc: dict, nf: int, C: int) -> np.ndarray:
+    gb = json.loads(json.dumps(doc["learner"]["gradient_booster"]))
+    m = gb["model"]
+    m["trees"], m["tree_info"], m["iteration_indptr"] = [], [], [0]
+    m["gbtree_model_param"]["num_trees"] = "0"
+    learner = dict(doc["learner"], gradient_booster=gb, feature_names=[], feature_types=[])
+    z = _core.Booster(model_file=bytearray(json.dumps({"learner": learner, "version": doc["version"]}).encode()))
+    out = _core.Booster.inplace_predict(z, np.zeros((1, nf), dtype=F32), predict_type="margin")
+    assert out.shape == (1, C) and out.dtype == F32, (out.shape, out.dtype)
+    return out[0].copy()
+
+
+def _multi_transform(obj: str, m: np.ndarray) -> np.ndarray:
+    from shira_cpp import outputs_cpp
+    lib = outputs_cpp._lib()
+    if not getattr(lib, "_shira_softmax_typed", False):
+        P = ctypes.c_void_p
+        lib.shira_xgb_softmax_rows.argtypes = [P, ctypes.c_int64, ctypes.c_int32, ctypes.c_int32, P]
+        lib.shira_xgb_softmax_rows.restype = ctypes.c_int
+        lib._shira_softmax_typed = True
+    n, C = m.shape
+    am = int(obj == "multi:softmax")
+    out = np.empty(n if am else (n, C), dtype=F32)
+    if lib.shira_xgb_softmax_rows(m.ctypes.data, n, C, am, out.ctypes.data) != 0:
+        raise RuntimeError("shira_xgb_softmax_rows failed")
+    return out
+
+
+def _split_wide(raw: list, nf: int) -> tuple[list, int, Any]:
+    from shira_cpp import outputs_cpp
+    allf = np.concatenate([r.feat for r in raw])
+    allt = np.concatenate([r.thr for r in raw])
+    src, slot = list(range(nf)), {}
+    for f in range(nf):
+        u = np.unique(allt[allf == f])
+        for s0 in range(254, u.size, 254):
+            src.append(f)
+            for tv in u[s0:s0 + 254].tolist():
+                slot[(f, tv)] = len(src) - 1
+    if len(src) == nf:
+        return raw, nf, None
+    out = []
+    for r in raw:
+        fe = r.feat.copy()
+        for i in np.flatnonzero(fe >= 0).tolist():
+            fe[i] = slot.get((int(fe[i]), float(r.thr[i])), int(fe[i]))
+        out.append(outputs_cpp.RawTree(fe, r.thr, r.dleft, r.left, r.right, r.value))
+    return out, len(src), np.asarray(src, dtype=np.int64)
+
+
+def _vec_handle(bst: Any, raw: list, nf: int, base: Any) -> Any:
+    from shira_cpp import outputs_cpp
+    lib = outputs_cpp._lib()
+    if not hasattr(lib, "shira_xgbv_prepare"):
+        return None
+    P, I32 = ctypes.c_void_p, ctypes.c_int32
+    lib.shira_xgbv_prepare.argtypes = [I32, P, P, P, P, P, P, P, I32, ctypes.c_float, ctypes.POINTER(ctypes.c_void_p)]
+    lib.shira_xgbv_predict.argtypes = [P, P, ctypes.c_int64, I32, P]
+    lib.shira_xgbv_free.argtypes = [P]
+    lib.shira_xgbv_prepare.restype = lib.shira_xgbv_predict.restype = lib.shira_xgbv_free.restype = ctypes.c_int
+    off = np.concatenate([[0], np.cumsum([r.feat.size for r in raw])]).astype(np.int32)
+    cat = [np.ascontiguousarray(np.concatenate([getattr(r, a) for r in raw]), dtype=dt)
+           for a, dt in (("feat", np.int32), ("thr", F32), ("dleft", np.int32), ("left", np.int32),
+                         ("right", np.int32), ("value", F32))]
+    h = ctypes.c_void_p()
+    rc = lib.shira_xgbv_prepare(len(raw), off.ctypes.data, *[a.ctypes.data for a in cat], nf, float(base), ctypes.byref(h))
+    if rc != 0 or not h.value:
+        return None
+    weakref.finalize(bst, lib.shira_xgbv_free, h.value)
+    return (lib, h.value)
+
+
+def _engine_forest(bst: Any, b: int) -> Any:
+    cache = bst.__dict__.setdefault("_shira_engine", {})
+    key = (int(b), int(bst.num_boosted_rounds()))
+    if key not in cache:
+        got = _engine_build(bst, int(b))
+        if isinstance(got, str):
+            LOG.info("shira.xgboost: predicts on stock XGBoost: %s", got)
+        cache[key] = got
+    return cache[key]
+
+
+def _engine_inplace(bst: Any, data: Any, iteration_range: Any, predict_type: str, missing: Any,
+                    validate_features: bool, base_margin: Any, strict_shape: bool) -> Any:
+    if base_margin is not None or strict_shape or predict_type not in ("value", "margin"):
+        return None
+    if not (isinstance(missing, float) and math.isnan(missing)):
+        return None
+    if not isinstance(data, np.ndarray) or data.ndim != 2 or data.dtype not in (np.float32, np.float64):
+        return None
+    if validate_features and bst.feature_names is not None:
+        return None
+    a, b = (int(v) for v in iteration_range)
+    if a != 0:
+        return None
+    got = _engine_forest(bst, b)
+    if isinstance(got, str):
+        return None
+    fr, obj, vec, cols = got
+    if data.shape[1] != (fr.nf if cols is None else int(cols.max()) + 1):
+        return None
+    C = fr.n_groups
+    if vec is not None and data.shape[0] >= VEC_MIN_ROWS:
+        xr = np.ascontiguousarray(data, dtype=F32)
+        hs = [vec[1]] if C == 1 else vec[1]
+        m = np.empty((C, xr.shape[0]), dtype=F32)
+        for c, h in enumerate(hs):
+            if vec[0].shira_xgbv_predict(h, xr.ctypes.data, xr.shape[0], _engine_threads(), m[c].ctypes.data) != 0:
+                raise RuntimeError("shira_xgbv_predict failed")
+        m = m[0] if C == 1 else np.ascontiguousarray(m.T)
+    else:
+        xr = data if cols is None else np.ascontiguousarray(data[:, cols])
+        m = np.ascontiguousarray(fr.predict(xr, _engine_threads()), dtype=F32)
+    if predict_type == "margin":
+        return m
+    return export.transform(obj, m) if C == 1 else _multi_transform(obj, m)
+
+
+def _shap_forest(tb: Any, b: int) -> Any:
+    from shira_cpp import outputs_cpp
+    cache = tb.__dict__.setdefault("_shira_engine", {})
+    key = ("shap", int(b), int(tb.num_boosted_rounds()))
+    if key in cache:
+        return cache[key]
+    doc = json.loads(tb.save_raw("json"))
+    learner = doc["learner"]
+    gb, mp = learner["gradient_booster"], learner["learner_model_param"]
+    obj, nr = learner["objective"]["name"], int(tb.num_boosted_rounds())
+    if gb.get("name") != "gbtree" or obj not in _ENGINE_OBJ or int(mp.get("num_class", "0")) > 1 \
+            or int(mp.get("num_target", "1")) != 1:
+        got: Any = f"booster {gb.get('name')} / objective {obj} / multi-output"
+    elif any(ft == "c" for ft in (learner.get("feature_types") or [])) or any(
+            int(v) != 0 for t in gb["model"]["trees"] for v in t.get("split_type", [])):
+        got = "categorical features"
+    elif not 0 <= int(b) <= nr:
+        got = f"iteration range of {b} rounds"
+    else:
+        nf = int(mp["num_feature"])
+        src = tb if int(b) in (0, nr) else tb[: int(b)]
+        got = outputs_cpp.from_xgboost(src, nf, float(export._doc_base_margin(doc, nf)))
+    if isinstance(got, str):
+        LOG.info("shira.xgboost: SHAP on stock XGBoost: %s", got)
+    cache[key] = got
+    return got
+
+
+def _engine_shap(bst: Any, data: Any, inter: bool, iteration_range: Any, training: bool, strict_shape: bool) -> Any:
+    if training or strict_shape or not isinstance(data, DMatrix) or isinstance(data, QuantileDMatrix):
+        return None
+    if inter and os.environ.get("SHIRA_XGB_MODE", "").strip().lower() in ("ordinary", "exact"):
+        return None
+    if data._shira_x is None or data.get_base_margin().size > 0:
+        return None
+    sm = getattr(bst, "shira_model", None)
+    tb = bst if sm is None or bst.__dict__.get("_shira_loaded") else bst._stats_booster()
+    if tb is None or tb.feature_names is not None:
+        return None
+    a, b = (int(v) for v in iteration_range)
+    if a != 0:
+        return None
+    fr = _shap_forest(tb, b)
+    x = data._shira_x
+    if isinstance(fr, str) or x.shape[1] != fr.nf:
+        return None
+    return np.asarray(fr.shap(x, _engine_threads(), interactions=inter, mode=2 if inter else None), dtype=F32)
+
+
 class _RouteBooster(Booster):
     pass
 
@@ -1335,23 +1771,31 @@ class _ReplayBooster(Booster):
     def __init__(self, params: Any, sm: export.ShiraModel, evals: list, start: SimpleNamespace | None = None) -> None:
         raw = export.zero_tree_json(sm.objective, sm.base_score, 1, sm.num_class, sm.objective_json)
         super().__init__(params, None, bytearray(raw))
-        self._sm, self._sets, self._full = sm, [], None
+        self._sm, self._sets, self._full, self._leafv = sm, [], None, None
         self._r0 = 0 if start is None else int(start.r0)
         self._nt = int(normalize_params(params)[0].get("nthread", 0)) or None
         C = sm.num_class
         for dm, _ in evals:
             n = dm.num_row()
             qdm = isinstance(dm, _core.QuantileDMatrix)
-            codes = sm.codes(dm._shira_x, clamp=qdm)
             w = dm.get_weight()
             stock = None
-            if not qdm and sm.below_min_split(dm._shira_x):
+            if sm.is_cat is not None:
+                stock = dm
+                if self._full is None:
+                    raw = export.to_ubj(sm)
+                    self._full = _core.Booster(model_file=bytearray(export.to_json(sm) if raw is None else raw))
+                    lt = sm.trees
+                    assert isinstance(lt, export.LazyTrees)
+                    self._leafv = [np.asarray(lt.leaf[t], F32) for t in range(len(lt))]
+            codes = None if stock is not None else sm.codes(dm._shira_x, clamp=qdm)
+            if stock is None and not qdm and sm.below_min_split(dm._shira_x):
                 stock = _core.DMatrix(dm._shira_x, base_margin=np.zeros((n, C) if C > 1 else n, F32))
                 if self._full is None:
                     self._full = _core.Booster(model_file=bytearray(export.to_json(sm)))
             rm = None
             m0 = None if start is None else start.evals[len(self._sets)]
-            if stock is None and C == 1 and isinstance(sm.trees, export.LazyTrees) and m0 is None:
+            if stock is None and C == 1 and isinstance(sm.trees, export.LazyTrees) and m0 is None and sm.num_parallel == 1:
                 rm = export.round_margins(sm, codes, len(sm.trees))
             self._sets.append(SimpleNamespace(codes=codes, y=dm.get_label(), w=w if w.size else None,
                                               zeros=np.zeros((n, 1), F32), stock=stock, rm=rm,
@@ -1364,6 +1808,15 @@ class _ReplayBooster(Booster):
     def advance(self, i: int) -> None:
         C = self._sm.num_class
         for st in self._sets:
+            if st.stock is not None and self._sm.is_cat is not None:
+                assert self._full is not None and self._leafv is not None
+                ids = np.asarray(self._full[i:i + 1].predict(st.stock, pred_leaf=True))
+                P = self._sm.num_parallel
+                ids = ids.reshape(st.m.shape[0], C * P).astype(np.int64)
+                for k in range(C * P):
+                    c = k // P
+                    st.m[:, c] = (st.m[:, c] + self._leafv[i * C * P + k][ids[:, k]]).astype(F32)
+                continue
             if st.stock is not None:
                 assert self._full is not None
                 leaves = self._full.predict(st.stock, output_margin=True, iteration_range=(i, i + 1))
@@ -1373,8 +1826,10 @@ class _ReplayBooster(Booster):
                 st.m[:, 0] = st.rm[i]
                 continue
             for c in range(C):
-                leaf = _trees.predict_margin([self._sm.trees[i * C + c]], st.codes, 0.0)
-                st.m[:, c] = (st.m[:, c] + leaf).astype(F32)
+                P = self._sm.num_parallel
+                for j in range(P):
+                    leaf = _trees.predict_margin([self._sm.trees[(i * C + c) * P + j]], st.codes, 0.0)
+                    st.m[:, c] = (st.m[:, c] + leaf).astype(F32)
 
     def eval_set(self, evals: Any, iteration: int = 0, feval: Any = None, output_margin: bool = True) -> str:
         assert feval is None and len(evals) == len(self._sets)
@@ -1405,7 +1860,7 @@ class _HistBooster(_core.Booster):
 
     def __init__(self, params: Any, sm: export.ShiraModel, evals: list, hist: np.ndarray) -> None:
         super().__init__()
-        assert len(evals) == 1 and hist.ndim == 1 and hist.size * sm.num_class == len(sm.trees)
+        assert len(evals) == 1 and hist.ndim == 1 and hist.size * sm.tpr == len(sm.trees)
         self._hist, self._metric = hist, _metric_name(params, sm)
 
     def num_boosted_rounds(self) -> int:
@@ -1436,7 +1891,7 @@ def _stops_at(params: Any, sm: export.ShiraModel, dtrain: Any, evals: list, esr:
     box = _cb.CallbackContainer([_cb.EarlyStopping(rounds=esr, maximize=maximize)], metric=None,
                                 output_margin=False)
     rep = box.before_training(_ReplayBooster(params, sm, evals))
-    rounds = len(sm.trees) // sm.num_class
+    rounds = len(sm.trees) // sm.tpr
     assert rounds >= 1 and esr >= 1
     for i in range(rounds):
         rep.advance(i)
@@ -1457,8 +1912,8 @@ def _replay(params: Any, sm: export.ShiraModel, dtrain: Any, evals: list, opts: 
     box = _cb.CallbackContainer(callbacks, metric=None, output_margin=False)
     first = _HistBooster(params, sm, evals, hist) if hist is not None else _ReplayBooster(params, sm, evals, start)
     rep = box.before_training(first)
-    rounds = len(sm.trees) // sm.num_class
-    assert isinstance(rep, (_ReplayBooster, _HistBooster)) and rounds * sm.num_class == len(sm.trees)
+    rounds = len(sm.trees) // sm.tpr
+    assert isinstance(rep, (_ReplayBooster, _HistBooster)) and rounds * sm.tpr == len(sm.trees)
     n_keep = rounds
     for i in range(rounds):
         if box.before_iteration(rep, i, dtrain, evals):
@@ -1500,7 +1955,7 @@ def _continued_json(old: Any, sm: export.ShiraModel) -> bytes:
 def _final_booster(params: Any, sm: export.ShiraModel, dtrain: Any, evals: list, old: Any = None) -> Booster:
     if old is not None:
         bst = Booster(params, [dtrain] + [d for d, _ in evals], bytearray(_continued_json(old, sm)))
-        assert bst.num_boosted_rounds() == old.num_boosted_rounds() + len(sm.trees) // sm.num_class
+        assert bst.num_boosted_rounds() == old.num_boosted_rounds() + len(sm.trees) // sm.tpr
         return bst
     raw = export.to_ubj(sm)
     raw = export.to_json(sm) if raw is None else raw
@@ -1514,7 +1969,7 @@ def _final_booster(params: Any, sm: export.ShiraModel, dtrain: Any, evals: list,
     names, types = getattr(dtrain, "feature_names", None), getattr(dtrain, "feature_types", None)
     if names is not None and bst.feature_names is None:
         bst.feature_names, bst.feature_types = names, types
-    assert bst.num_boosted_rounds() * sm.num_class == len(sm.trees)
+    assert bst.num_boosted_rounds() * sm.tpr == len(sm.trees)
     return bst
 
 
@@ -1605,6 +2060,77 @@ def _start_fit(params: Any, dtrain: Any, rounds: int, ev: list, kw: dict[str, An
     return _final_booster(params, sm, dtrain, ev).reset(), None
 
 
+def _multi_vec(p: dict[str, Any]) -> tuple[bool, np.ndarray | None]:
+    if not str(p.get("objective", "")).startswith("multi:") or "num_class" not in p:
+        return False, None
+    b = p.get("base_score")
+    if b is None:
+        return True, None
+    if isinstance(b, (list, tuple, np.ndarray)):
+        v = np.asarray(b, dtype=F32).reshape(-1)
+        return v.size == int(p["num_class"]) and bool(np.all(np.isfinite(v))), v
+    return False, None
+
+
+def _multi_vec_reason(params: Any, dtrain: Any, rounds: int, ev: list, kw: dict[str, Any]) -> str | None:
+    p = normalize_params(params)[0]
+    on, given = _multi_vec(p)
+    if not on:
+        return "not a multi:* call with a per-class intercept"
+    for key in ("obj", "custom_metric", "xgb_model"):
+        if kw.get(key) is not None:
+            return f"{key} is set"
+    for cb in kw.get("callbacks") or []:
+        if type(cb) not in (_cb.EarlyStopping, _cb.EvaluationMonitor):
+            return f"callback {type(cb).__name__}"
+    q = {k: v for k, v in p.items() if k != "base_score"}
+    reason = why_not(dict(q, base_score=0.5))
+    if reason:
+        return reason
+    if p.get("multi_strategy", "one_output_per_tree") != "one_output_per_tree":
+        return "multi_strategy multi_output_tree (the vector-leaf route takes it)"
+    if not 1 <= int(rounds) <= MAX_ROUNDS:
+        return f"num_boost_round {rounds}"
+    cat = _is_cat(dtrain)
+    if cat and any(_is_cat(dm) != cat or _cat_raw(dm) is None for dm, _ in ev):
+        return "categorical features with an eval set SHIRA cannot read as category codes"
+    reason = _data_reason(dtrain, "dtrain", cat_ok=cat)
+    for dm, name in ev:
+        reason = reason or _data_reason(dm, f"eval set {name!r}", cat_ok=cat)
+        if not reason and (dm.num_col() != dtrain.num_col() or isinstance(dm, _core.QuantileDMatrix)):
+            reason = f"eval set {name!r}: another feature count, or a QuantileDMatrix"
+    return reason
+
+
+def _multi_vec_fit(params: Any, dtrain: Any, rounds: int, ev: list, kw: dict[str, Any]) -> tuple[Any, str | None]:
+    p = dict(normalize_params(params)[0])
+    _, given = _multi_vec(p)
+    C = int(p["num_class"])
+    y = np.ascontiguousarray(dtrain.get_label(), dtype=F32)
+    w0 = dtrain.get_weight()
+    w = np.ascontiguousarray(w0, dtype=F32) if w0.size else None
+    v = given if given is not None else _fit.multi_intercept(y, w, C, _call_threads(p))
+    assert v.shape == (C,)
+    p["base_score"] = float(v[0])
+    p["_shira_start_margin"] = np.ascontiguousarray(np.broadcast_to(v, (int(dtrain.num_row()), C)), dtype=F32)
+    p["_shira_class_base"] = v
+    n_log = len(first_read_log)
+    sm, _, reason, _ = _train_shira(p, dtrain, int(rounds), [], {}, allow_fr=first_read())
+    if reason or sm is None:
+        return None, reason
+    sm.base_vec = v
+    fr = len(first_read_log) > n_log and first_read_log[-1].get("kept") is not None
+    start = SimpleNamespace(old=None, r0=0, evals=[np.ascontiguousarray(np.broadcast_to(v, (dm.num_row(), C)),
+                                                                         dtype=F32) for dm, _ in ev])
+    LOG.info("shira.xgboost: multi-class with XGBoost 3.2's per-class intercept (%s) on SHIRA's engine: %s",
+             "the caller's base_score vector" if given is not None else "its own rule",
+             "the first read (shapes by SHIRA's engine on the stride sample, values on every row)" if fr
+             else "the exact engine (stock's own model)")
+    if ev or kw.get("early_stopping_rounds") or kw.get("callbacks"):
+        return _replay(params, sm, dtrain, ev, kw, None, start), None
+    return _final_booster(params, sm, dtrain, ev).reset(), None
+
+
 def _shira_model(params: Any, dtrain: Any, rounds: int, ev: list,
                  kw: dict[str, Any]) -> tuple[export.ShiraModel | None, str | None]:
     p, metrics, _ = normalize_params(params)
@@ -1621,7 +2147,7 @@ def _shira_model(params: Any, dtrain: Any, rounds: int, ev: list,
                  "feature's last cut or below its first), so the sample fit's history would not be stock's")
         sm, esr, reason, hist = _train_shira(p, dtrain, rounds, ev, kw, allow_fr=False)
         fr_es = False
-    trained = len(sm.trees) // sm.num_class
+    trained = len(sm.trees) // sm.tpr
     agree = _engine_eval_exact(sm, ev[-1][0]) if esr else True
     if (esr and not fr_es and trained < rounds and not agree
             and _stops_at(params, sm, dtrain, ev, esr, kw.get("maximize")) != trained):
@@ -2178,11 +2704,18 @@ def _route_leaf_ids_cat(trees: list, leaf_nodes: list, nl: np.ndarray, x: np.nda
                 bits = np.packbits(left, bitorder="little").view(np.uint32)
                 nodes[t, i] = (f, 9 * len(cat_words), 2, lc[i], rc[i])
                 cat_words.append(np.ascontiguousarray(bits[:9]))
+            elif is_cat[f]:
+                left = np.zeros(KCAT_CODES, dtype=bool)
+                left[1:] = np.arange(KCAT_CODES - 1, dtype=F32) < np.float32(tr["split_conditions"][i])
+                left[0] = bool(dl)
+                bits = np.packbits(left, bitorder="little").view(np.uint32)
+                nodes[t, i] = (f, 9 * len(cat_words), 2, lc[i], rc[i])
+                cat_words.append(np.ascontiguousarray(bits[:9]))
             else:
                 k = int(np.searchsorted(tabs[f], np.float32(tr["split_conditions"][i]), side="left")) + 1
                 nodes[t, i] = (f, k, dl, lc[i], rc[i])
     count = np.array([len(tr["left_children"]) for tr in trees], dtype=np.int32)
-    ids, nl2 = product_cpp.leaf_ids_lanes(codes, nodes, count, nthread=th, cat=np.concatenate(cat_words))
+    ids, nl2 = product_cpp.leaf_ids_cat(codes, nodes, count, np.concatenate(cat_words), nthread=th)
     assert np.array_equal(nl2, nl)
     want = np.uint16 if int(nl.max()) > 255 else np.uint8
     return ids if ids.dtype == want else ids.astype(want)
@@ -2497,7 +3030,11 @@ def _stock_sample_fit(params: Any, dtrain: Any, rounds: int, ev: list, kw: dict[
     custom = kw.get("obj") is not None
     xrn = _xrn_on(p, dtrain)
     refresh = str(p.get("objective", "")).startswith("rank:") and not xrn
-    base = None if (refresh or custom or xrn) else _stock_base(p, y, w, th)
+    exact_obj = p.get("tree_method") == "exact" and str(p.get("objective", "reg:squarederror")) in EXACT_OBJ and \
+        not cat and "base_score" not in p and _spw(p) == 1.0
+    base = None if (refresh or custom or xrn) else (
+        float(_fit.intercept(str(p.get("objective", "reg:squarederror")), y, w, th, 1.0)) if exact_obj
+        else _stock_base(p, y, w, th))
     multi = str(p.get("objective", "")).startswith("multi:")
     rows = (n - 1) * np.arange(m, dtype=np.int64) // max(1, m - 1)
     gp = dtrain.get_uint_info("group_ptr").astype(np.int64)
@@ -2532,9 +3069,17 @@ def _stock_sample_fit(params: Any, dtrain: Any, rounds: int, ev: list, kw: dict[
     cth = _route_fit_threads(p, nf, int(rows.size), bool(evs))
     if cth:
         sp["nthread"] = cth
-    bst = _STOCK["train"](sp, ds, rounds, evals=evs, early_stopping_rounds=kw.get("early_stopping_rounds"), obj=kw.get("obj"),
-                          evals_result=hist, verbose_eval=kw.get("verbose_eval", True) if evs else False,
-                          maximize=kw.get("maximize"), callbacks=None if watch is None else [watch])
+    dsx = None if cat else DMatrix(np.ascontiguousarray(x[rows]), label=y[rows], weight=None if w is None else w[rows],
+                                   nthread=th)
+    if dsx is not None and gs is None and watch is None and _exact_reason(sp, dsx, rounds, evs, kw) is None:
+        sm_s, _ = _exact_fit(sp, dsx, rounds)
+        bst = _final_booster(sp, sm_s, dsx, [])
+        grower = "SHIRA's exact grower (stock's own sample model)"
+    else:
+        bst = _STOCK["train"](sp, ds, rounds, evals=evs, early_stopping_rounds=kw.get("early_stopping_rounds"),
+                              obj=kw.get("obj"), evals_result=hist, verbose_eval=kw.get("verbose_eval", True) if evs else False,
+                              maximize=kw.get("maximize"), callbacks=None if watch is None else [watch])
+        grower = "stock XGBoost"
     attrs = {k: v for k, v in bst.attributes().items() if v is not None}
     if refresh:
         if attrs.get("best_iteration") is not None:
@@ -2596,10 +3141,12 @@ def _stock_sample_fit(params: Any, dtrain: Any, rounds: int, ev: list, kw: dict[
         out.set_attr(**attrs)
     if kw.get("evals_result") is not None:
         kw["evals_result"].update(hist)
-    first_read_log.append({"n": n, "m": m, "kept": m, "route": "stock sample", "hist": None})
-    LOG.info("shira.xgboost: fitted the first-read way (SHIRA's default) by the general route: %s; tree shapes by stock "
-             "XGBoost with the caller's settings on %d stride-sample rows, leaf values on all %d rows by the product "
-             "(not stock's trees); prediction is stock XGBoost's; SHIRA_XGB_MODE=ordinary runs stock", reason, m, n)
+    first_read_log.append({"n": n, "m": m, "kept": m, "route": "stock sample" if grower == "stock XGBoost" else
+                           "exact sample", "hist": None})
+    LOG.info("shira.xgboost: fitted the first-read way (SHIRA's default) by the general route: %s; tree shapes by %s "
+             "with the caller's settings on %d stride-sample rows, leaf values on all %d rows by the product "
+             "(not stock's trees); prediction is stock XGBoost's; SHIRA_XGB_MODE=ordinary gives stock's own model (%s)", reason,
+             grower, m, n, "SHIRA's exact grower" if grower != "stock XGBoost" else "stock XGBoost")
     return out, None
 
 
@@ -2765,10 +3312,423 @@ def _aft_fit(params: Any, dtrain: Any, rounds: int, kw: dict[str, Any]) -> tuple
     return out, None
 
 
+def _dart_plain_params(params: Any, kw: dict) -> dict | None:
+    p = dict(params.items() if hasattr(params, "items") else params)
+    if p.get("booster") != "dart":
+        return None
+    if any(kw.get(k) for k in ("evals", "obj", "early_stopping_rounds", "xgb_model", "callbacks", "custom_metric")):
+        return None
+    try:
+        rate, skip, one = float(p.get("rate_drop", 0.0)), float(p.get("skip_drop", 0.0)), int(p.get("one_drop", 0))
+    except (TypeError, ValueError):
+        return None
+    if not ((rate == 0.0 and one == 0) or skip == 1.0):
+        return None
+    return {k: v for k, v in p.items() if k not in DART_KEYS and k != "booster"}
+
+
+APPROX_HIST_OBJ = ("reg:squarederror", "reg:absoluteerror", "reg:quantileerror")
+
+
+def _approx_plain_params(params: Any, dtrain: Any) -> dict | None:
+    p = dict(params.items() if hasattr(params, "items") else params)
+    if p.get("tree_method") != "approx" or str(p.get("booster") or "gbtree") != "gbtree":
+        return None
+    if str(p.get("objective") or "reg:squarederror") not in APPROX_HIST_OBJ:
+        return None
+    try:
+        if float(p.get("subsample") or 1.0) != 1.0 or int(p.get("num_parallel_tree") or 1) != 1:
+            return None
+        if int(dtrain.get_float_info("weight").size) > 0:
+            return None
+    except (TypeError, ValueError, AttributeError):
+        return None
+    return dict(p, tree_method="hist")
+
+
+def _approx_loose_params(params: Any) -> dict | None:
+    p = dict(params.items() if hasattr(params, "items") else params)
+    if not first_read() or p.get("tree_method") != "approx" or str(p.get("booster") or "gbtree") != "gbtree":
+        return None
+    return dict(p, tree_method="hist")
+
+
+def _as_dart(bst: Any, params: Any) -> Any:
+    doc = json.loads(bytes(bst.save_raw("json")))
+    gbm = doc["learner"]["gradient_booster"]
+    assert gbm["name"] == "gbtree", gbm["name"]
+    trees = len(gbm["model"]["trees"])
+    doc["learner"]["gradient_booster"] = {"name": "dart", "gbtree": gbm, "weight_drop": [1.0] * trees}
+    out = _core.Booster(dict(params.items() if hasattr(params, "items") else params))
+    out.load_model(bytearray(json.dumps(doc).encode()))
+    assert out.num_boosted_rounds() == bst.num_boosted_rounds()
+    return out
+
+
 def train(params: Any, dtrain: Any, num_boost_round: int = 10, *, evals: Any = None, obj: Any = None,
           maximize: Any = None, early_stopping_rounds: Any = None, evals_result: Any = None,
           verbose_eval: Any = True, xgb_model: Any = None, callbacks: Any = None,
           custom_metric: Any = None) -> Any:
+    global last_backend
+    kw = {"evals": evals, "obj": obj, "maximize": maximize, "early_stopping_rounds": early_stopping_rounds,
+          "evals_result": evals_result, "verbose_eval": verbose_eval, "xgb_model": xgb_model,
+          "callbacks": callbacks, "custom_metric": custom_metric}
+    q = _dart_plain_params(params, kw) if params is not None else None
+    if q is not None:
+        bst = _train_any(q, dtrain, num_boost_round, verbose_eval=verbose_eval)
+        if last_backend == "shira":
+            LOG.info("shira.xgboost: booster dart with no drop possible: trained as the gbtree call it equals, returned "
+                     "as a dart model with every tree weight 1")
+            return _as_dart(bst, params)
+        backend_history.pop()
+    qa = _approx_plain_params(params, dtrain) if params is not None and dtrain is not None else None
+    if qa is not None:
+        bst = _train_any(qa, dtrain, num_boost_round, **kw)
+        if last_backend == "shira":
+            LOG.info("shira.xgboost: tree_method approx with hessian 1 on every row: its sketch is hist's, trained as "
+                     "the hist call it equals")
+            return bst
+        backend_history.pop()
+    ql = _approx_loose_params(params) if params is not None and qa is None else None
+    if ql is not None:
+        bst = _train_any(ql, dtrain, num_boost_round, **kw)
+        if last_backend == "shira":
+            LOG.info("shira.xgboost: tree_method approx with a hessian that varies: fitted with hist's fixed cut points "
+                     "(stock's approx re-sketches its cuts every round by the hessians; not stock's approx "
+                     "model); SHIRA_XGB_MODE=ordinary runs stock's approx")
+            return bst
+        backend_history.pop()
+    return _train_any(params, dtrain, num_boost_round, **kw)
+
+
+DART_DROP_OBJ = ("reg:squarederror", "reg:logistic", "binary:logistic", "count:poisson")
+
+
+def _dart_drop_reason(params: Any, dtrain: Any, rounds: int, ev: list, kw: dict[str, Any]) -> str | None:
+    p, metrics, bad = normalize_params(params)
+    if p.get("booster") != "dart":
+        return "not booster dart"
+    if bad:
+        return bad
+    if _mode() == "ordinary":
+        return "SHIRA_XGB_MODE=ordinary (stock's dart)"
+    if str(p.get("objective", "reg:squarederror")) not in DART_DROP_OBJ:
+        return f"booster dart with objective {p.get('objective')!r}"
+    if str(p.get("sample_type", "uniform")) not in ("uniform", "weighted") or \
+            str(p.get("normalize_type", "tree")) not in ("tree", "forest"):
+        return "booster dart with another sample_type / normalize_type"
+    if int(p.get("num_parallel_tree", 1)) != 1 or int(p.get("num_class", 0) or 0) > 1:
+        return "booster dart with num_parallel_tree or more than one class"
+    if ev or metrics or kw.get("callbacks") or any(kw.get(k) is not None for k in
+                                                   ("obj", "xgb_model", "custom_metric", "early_stopping_rounds")):
+        return "booster dart with eval sets, eval_metric, callbacks, early stopping, a starting model or a custom objective"
+    if not 1 <= int(rounds) <= MAX_ROUNDS:
+        return f"num_boost_round {rounds}"
+    q = {k: v for k, v in p.items() if k not in DART_KEYS and k != "booster"}
+    why = _call_reason(q, dtrain, int(rounds), [], {})
+    return f"booster dart: {why}" if why else None
+
+
+def _dart_draw(rng: Any, w: list, p: dict[str, Any]) -> list:
+    if not w:
+        return []
+    if float(p.get("skip_drop", 0.0)) > 0.0 and rng.random() < float(p["skip_drop"]):
+        return []
+    rate, n = float(p.get("rate_drop", 0.0)), len(w)
+    u = rng.random(n)
+    if str(p.get("sample_type", "uniform")) == "weighted":
+        sw = float(np.sum(np.asarray(w, dtype=F32), dtype=F32))
+        idx = np.flatnonzero(u < rate * n * np.asarray(w, dtype=np.float64) / sw).tolist()
+        if int(p.get("one_drop", 0)) and not idx:
+            pw = np.asarray(w, dtype=np.float64)
+            idx = [int(rng.choice(n, p=pw / pw.sum()))]
+    else:
+        idx = np.flatnonzero(u < rate).tolist()
+        if int(p.get("one_drop", 0)) and not idx:
+            idx = [int(rng.integers(0, n))]
+    return idx
+
+
+def _dart_normalize(w: list, drop: list, eta: float, p: dict[str, Any]) -> float:
+    lr = F32(eta)
+    k = len(drop)
+    if k == 0:
+        return 1.0
+    if str(p.get("normalize_type", "tree")) == "forest":
+        factor = F32(1.0) / (F32(1.0) + lr)
+        new = factor
+    else:
+        factor = F32(F32(k) / (F32(k) + lr))
+        new = F32(F32(1.0) / (F32(k) + lr))
+    for i in drop:
+        w[i] = float(F32(w[i]) * factor)
+    return float(new)
+
+
+def _dart_drop_fit(params: Any, dtrain: Any, rounds: int) -> tuple[Any, str]:
+    p = normalize_params(params)[0]
+    obj = str(p.get("objective", "reg:squarederror"))
+    q = {k: v for k, v in p.items() if k not in DART_KEYS and k != "booster"}
+    run, why = _prepare(q, dtrain)
+    assert run is not None and not why, why
+    qe = _engine_params(q, run.sm.base_score)
+    eta = float(_pget(q, ("eta",), 0.3))
+    rng = np.random.default_rng(int(p.get("seed", 0)))
+    y = np.asarray(run.y, dtype=np.float64)
+    sw = None if run.w is None else np.asarray(run.w, dtype=np.float64)
+    st = {"prev": None, "contrib": [], "w": [], "drop": [], "full": None}
+    base = float(run.sm.base_margin)
+
+    def grad_fn(pr: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        pr64 = np.asarray(pr, dtype=np.float64)
+        if st["prev"] is None:
+            st["full"] = np.full(pr64.size, base)
+        else:
+            c = (pr64 - st["prev"]).astype(F32)
+            old = {i: st["w"][i] for i in st["drop"]}
+            wn = _dart_normalize(st["w"], st["drop"], eta, p)
+            for i in st["drop"]:
+                st["full"] += (st["w"][i] - old[i]) * st["contrib"][i]
+            st["contrib"].append(c)
+            st["w"].append(wn)
+            st["full"] += wn * c.astype(np.float64)
+        st["prev"] = pr64
+        st["drop"] = _dart_draw(rng, st["w"], p)
+        m = st["full"].copy()
+        for i in st["drop"]:
+            m -= st["w"][i] * st["contrib"][i]
+        if obj == "reg:squarederror":
+            g, h = m - y, np.ones_like(m)
+        elif obj == "count:poisson":
+            g, h = np.exp(m) - y, np.exp(m + float(_pget(p, ("max_delta_step",), 0.7)))
+        else:
+            pp = 1.0 / (1.0 + np.exp(-m))
+            g, h = pp - y, np.maximum(pp * (1.0 - pp), 1e-16)
+        if sw is not None:
+            g, h = g * sw, h * sw
+        return g.astype(F32), h.astype(F32)
+
+    trees, n_rounds, _ = _fit.engine_es(qe, run.codes, run.sm.ip, run.y, int(rounds), None, None, 0, grad_fn=grad_fn)
+    assert n_rounds == rounds
+    wl = list(st["w"])
+    wl.append(_dart_normalize(wl, st["drop"], eta, p))
+    assert len(wl) == rounds
+    run.sm.trees = trees
+    bst = _final_booster(q, run.sm, dtrain, [])
+    doc = json.loads(bytes(bst.save_raw("json")))
+    gbm = doc["learner"]["gradient_booster"]
+    doc["learner"]["gradient_booster"] = {"name": "dart", "gbtree": gbm, "weight_drop": [float(v) for v in wl]}
+    out = _core.Booster(dict(params.items() if hasattr(params, "items") else params))
+    out.load_model(bytearray(json.dumps(doc).encode()))
+    drops = sum(1 for v in wl if v != 1.0)
+    return out, (f"booster dart with drops on SHIRA's engine: SHIRA's own drop draws with stock's rules, the margins "
+                 f"without the dropped trees by subtracting their stored contributions, stock's weight normalization "
+                 f"({drops} of {rounds} trees reweighted); to rounding, not stock's random stream; "
+                 "SHIRA_XGB_MODE=ordinary runs stock's dart")
+
+
+EXACT_OBJ = ("reg:squarederror", "reg:logistic", "binary:logistic", "binary:logitraw", "count:poisson")
+EXACT_KEYS = frozenset({"tree_method", "booster", "objective", "eta", "lambda", "alpha", "max_depth", "min_child_weight",
+                        "gamma", "max_delta_step", "subsample", "colsample_bytree", "colsample_bylevel",
+                        "colsample_bynode", "nthread", "seed", "seed_per_iteration", "base_score", "scale_pos_weight",
+                        "num_parallel_tree", "grow_policy", "max_leaves", "verbosity", "silent", "validate_parameters",
+                        "disable_default_eval_metric", "device", "num_class", "multi_strategy", "max_bin"})
+
+
+def _exact_reason(params: Any, dtrain: Any, rounds: int, ev: list, kw: dict[str, Any]) -> str | None:
+    p, metrics, bad = normalize_params(params)
+    if p.get("tree_method") != "exact":
+        return "not tree_method exact"
+    if bad:
+        return bad
+    obj = str(p.get("objective", "reg:squarederror"))
+    if obj not in EXACT_OBJ:
+        return f"tree_method exact with objective {obj!r} (SHIRA takes {', '.join(EXACT_OBJ)})"
+    if str(p.get("booster", "gbtree")) != "gbtree" or int(p.get("num_parallel_tree", 1)) != 1 or \
+            int(p.get("num_class", 0) or 0) > 1 or str(p.get("multi_strategy", "one_output_per_tree")) != "one_output_per_tree":
+        return "tree_method exact with another booster, num_parallel_tree, num_class or multi_strategy"
+    depth = int(p.get("max_depth", 6))
+    if not 1 <= depth <= 20 or str(p.get("grow_policy", "depthwise")) != "depthwise" or int(p.get("max_leaves", 0)) != 0:
+        return f"tree_method exact with max_depth {depth}, lossguide or max_leaves"
+    if float(p.get("min_child_weight", 1.0)) <= 0.0 or float(p.get("gamma", 0.0)) != 0.0 or _spw(p) != 1.0:
+        return "tree_method exact with min_child_weight 0, gamma or scale_pos_weight"
+    if any(float(p.get(k, 1.0)) != 1.0 for k in ("subsample", "colsample_bytree", "colsample_bylevel", "colsample_bynode")):
+        return "tree_method exact with row or column sampling"
+    if str(p.get("device", "cpu")) != "cpu":
+        return f"tree_method exact on device {p.get('device')!r}"
+    if ev or metrics or kw.get("callbacks") or any(kw.get(k) is not None for k in
+                                                   ("obj", "xgb_model", "custom_metric", "early_stopping_rounds")):
+        return ("tree_method exact with eval sets, eval_metric, callbacks, early stopping, a starting model or a custom "
+                "objective / metric")
+    if not 1 <= int(rounds) <= MAX_ROUNDS:
+        return f"num_boost_round {rounds}"
+    if not isinstance(dtrain, DMatrix) or isinstance(dtrain, _core.QuantileDMatrix) or \
+            not isinstance(dtrain.__dict__.get("_shira_x"), np.ndarray):
+        return "tree_method exact on a matrix that is not SHIRA's DMatrix of a numpy array"
+    if _is_cat(dtrain):
+        return "tree_method exact with categorical features (stock refuses them)"
+    why = _data_reason(dtrain, "dtrain")
+    if why:
+        return why
+    if dtrain.get_float_info("base_margin").size > 0 or dtrain.num_row() >= 2 ** 31:
+        return "tree_method exact with a base_margin, or 2^31 rows or more"
+    y = dtrain.get_label()
+    if obj in ("binary:logistic", "reg:logistic") and not bool(np.all((y >= 0) & (y <= 1))):
+        return "logistic labels outside [0, 1] (stock's own error)"
+    if obj == "count:poisson" and not bool(np.all(y >= 0)):
+        return "count:poisson with a negative label (stock's own error)"
+    rest = sorted(set(p) - EXACT_KEYS)
+    left = set(rest) - _stock_ignores(p, rest) if rest else set()
+    return f"tree_method exact with {sorted(left)}" if left else None
+
+
+def _exact_model(p: dict[str, Any], obj: str, base: float, margin: float, nf: int, obj_json: dict, out: dict) -> Any:
+    nodes, cond, cnt = out["nodes"], out["cond"], out["count"]
+    T, maxn = nodes.shape[0], nodes.shape[1]
+    live = np.arange(maxn)[None, :] < cnt[:, None]
+    split = live & (nodes[:, :, 0] >= 0)
+    lo = F32(-np.finfo(np.float32).max)
+    segs = []
+    for f in range(nf):
+        vals = np.unique(cond[split & (nodes[:, :, 0] == f)].astype(F32))
+        segs.append(np.concatenate([[lo], vals]).astype(F32))
+    ip = np.concatenate([[0], np.cumsum([sg.size for sg in segs])]).astype(np.int64)
+    cv = np.concatenate(segs).astype(F32)
+    nd = np.array(nodes, copy=True)
+    ti, vi = np.nonzero(split)
+    fs = nodes[ti, vi, 0]
+    nd[ti, vi, 1] = [int(np.searchsorted(segs[f], F32(c))) for f, c in zip(fs.tolist(), cond[ti, vi].tolist())]
+    nd[~live] = 0
+    nd[~split & live, 0] = -1
+    leaf = np.where(split, F32(0), out["leaf"]).astype(F32)
+    lt = export.LazyTrees(nd, leaf, cnt.astype(np.int32))
+    lt.cover, lt.gain, lt.bw = out["cover"], out["gain"], out["bw"]
+    assert T == len(lt) and bool(np.all(cv[ip[fs] + nd[ti, vi, 1]] == cond[ti, vi]))
+    return export.ShiraModel(obj, float(base), float(margin), nf, ip, cv, lt, 1, obj_json)
+
+
+def _exact_fit(params: Any, dtrain: Any, rounds: int) -> tuple[export.ShiraModel, str]:
+    from shira_cpp import xgb_exact_cpp
+
+    p = normalize_params(params)[0]
+    obj = str(p.get("objective", "reg:squarederror"))
+    th = _call_threads(p)
+    x = dtrain._shira_x
+    nf = int(x.shape[1])
+    y = np.ascontiguousarray(dtrain.get_label(), dtype=F32)
+    w0 = dtrain.get_weight()
+    w = np.ascontiguousarray(w0, dtype=F32) if w0.size else None
+    base = F32(p["base_score"]) if "base_score" in p else _fit.intercept(obj, y, w, th, 1.0)
+    assert base is not None, "the exact objectives have a closed-form intercept"
+    obj_json, margin = _objective_and_margin(p, nf, obj, float(base), 1)
+    mds = float(_pget(p, ("max_delta_step",), 0.7 if obj == "count:poisson" else 0.0))
+    out = xgb_exact_cpp.exact_train(x, y, w, obj, float(margin), mds, int(rounds), int(p.get("max_depth", 6)),
+                                    float(_pget(p, ("eta",), 0.3)), float(_pget(p, ("lambda",), 1.0)),
+                                    float(_pget(p, ("alpha",), 0.0)), float(_pget(p, ("min_child_weight",), 1.0)), th,
+                                    tree_max_delta_step=mds)
+    sm = _exact_model(p, obj, float(base), float(margin), nf, obj_json, out)
+    return sm, (f"tree_method exact on SHIRA's exact grower (stock's ColMaker arithmetic: the sorted columns, the scans "
+                f"of every value change, {th} thread block(s); stock's own model)")
+
+
+GBL_TRAIN_OBJ = ("reg:squarederror", "reg:logistic", "binary:logistic", "binary:logitraw", "count:poisson")
+GBL_KEYS = frozenset({"booster", "objective", "eta", "lambda", "alpha", "updater", "feature_selector", "top_k",
+                      "tolerance", "nthread", "seed", "seed_per_iteration", "base_score", "max_delta_step",
+                      "scale_pos_weight", "num_class", "verbosity", "silent", "validate_parameters",
+                      "disable_default_eval_metric", "device"})
+_GBL_NOT_OBJ = ("booster", "updater", "feature_selector", "top_k", "tolerance", "eta", "lambda", "alpha")
+
+
+def _gbl_reason(params: Any, dtrain: Any, rounds: int, ev: list, kw: dict[str, Any]) -> str | None:
+    p, metrics, bad = normalize_params(params)
+    if p.get("booster") != "gblinear":
+        return "not booster gblinear"
+    if bad:
+        return bad
+    obj = str(p.get("objective", "reg:squarederror"))
+    if obj not in GBL_TRAIN_OBJ:
+        return f"booster gblinear with objective {obj!r} (SHIRA takes {', '.join(GBL_TRAIN_OBJ)})"
+    if str(p.get("updater", "shotgun")) not in ("shotgun", "coord_descent"):
+        return f"booster gblinear with updater {p.get('updater')!r}"
+    if str(p.get("feature_selector", "cyclic")) != "cyclic" or int(p.get("top_k", 0)) != 0:
+        return "booster gblinear with a feature_selector other than cyclic, or top_k"
+    if float(p.get("tolerance", 0.0)) != 0.0 or int(p.get("num_class", 0) or 0) > 1 or _spw(p) != 1.0:
+        return "booster gblinear with tolerance, more than one class or scale_pos_weight"
+    if str(p.get("device", "cpu")) != "cpu":
+        return f"booster gblinear on device {p.get('device')!r}"
+    if ev or metrics or kw.get("callbacks") or any(kw.get(k) is not None for k in
+                                                   ("obj", "xgb_model", "custom_metric", "early_stopping_rounds")):
+        return ("booster gblinear with eval sets, eval_metric, callbacks, early stopping, a starting model or a custom "
+                "objective / metric")
+    if not 1 <= int(rounds) <= MAX_ROUNDS:
+        return f"num_boost_round {rounds}"
+    if not isinstance(dtrain, DMatrix) or isinstance(dtrain, _core.QuantileDMatrix) or \
+            not isinstance(dtrain.__dict__.get("_shira_x"), np.ndarray):
+        return "booster gblinear on a matrix that is not SHIRA's DMatrix of a numpy array"
+    if _is_cat(dtrain):
+        return "booster gblinear with categorical features"
+    why = _data_reason(dtrain, "dtrain")
+    if why:
+        return why
+    if dtrain.get_float_info("base_margin").size > 0 or dtrain.num_row() >= 2 ** 31:
+        return "booster gblinear with a base_margin, or 2^31 rows or more"
+    y = dtrain.get_label()
+    if obj in ("binary:logistic", "reg:logistic") and not bool(np.all((y >= 0) & (y <= 1))):
+        return "logistic labels outside [0, 1] (stock's own error)"
+    if obj == "count:poisson" and not bool(np.all(y >= 0)):
+        return "count:poisson with a negative label (stock's own error)"
+    rest = sorted(set(p) - GBL_KEYS)
+    left = set(rest) - _stock_ignores(p, rest) if rest else set()
+    return f"booster gblinear with {sorted(left)}" if left else None
+
+
+def _gbl_fit(params: Any, dtrain: Any, rounds: int) -> tuple[Any, str]:
+    from shira_cpp import xgb_linear_cpp
+
+    p = normalize_params(params)[0]
+    obj = str(p.get("objective", "reg:squarederror"))
+    th = _call_threads(p)
+    x = dtrain._shira_x
+    n, nf = int(x.shape[0]), int(x.shape[1])
+    y = np.ascontiguousarray(dtrain.get_label(), dtype=F32)
+    w0 = dtrain.get_weight()
+    w = np.ascontiguousarray(w0, dtype=F32) if w0.size else None
+    base = F32(p["base_score"]) if "base_score" in p else _fit.intercept(obj, y, w, th, 1.0)
+    assert base is not None and y.size == n, "gblinear's objectives have a closed-form intercept"
+    obj_json, margin = _objective_and_margin({k: v for k, v in p.items() if k not in _GBL_NOT_OBJ}, nf, obj, float(base), 1)
+    eta = float(_pget(p, ("eta",), 0.5))
+    lam, alpha = float(_pget(p, ("lambda",), 0.0)), float(_pget(p, ("alpha",), 0.0))
+    mds = float(_pget(p, ("max_delta_step",), 0.7)) if obj == "count:poisson" else 0.0
+    if obj == "reg:squarederror" and _mode() != "ordinary":
+        from . import windows as _win
+
+        xd = np.nan_to_num(np.asarray(x, dtype=np.float64), nan=0.0)
+        blocks = max(1, min(th, n // 4096))
+        starts = (n * np.arange(blocks + 1, dtype=np.int64)) // blocks
+        ww = np.ones(n, dtype=np.float64) if w is None else w.astype(np.float64)
+        tot = _win.block_totals_many(xd, y.astype(np.float64), ww, starts, np.zeros(nf), 0.0, th).sum(axis=0)
+        coef, bias = xgb_linear_cpp.linear_sums(tot, nf, float(margin), eta, lam, alpha, int(rounds))
+        line = (f"the sums route (X'WX and X'Wy from one pass over the rows, then {rounds} rounds of the coordinate "
+                "updates on the F x F sums; stock's coefficients to rounding; SHIRA_XGB_MODE=ordinary gives stock's bits)")
+    else:
+        coef, bias = xgb_linear_cpp.linear_exact(np.asfortranarray(x, dtype=F32), y, w, obj, float(margin), eta, lam,
+                                                 alpha, mds, int(rounds), th, th)
+        line = ("the exact route (stock's coordinate arithmetic: " + ("coord_descent's" if p.get("updater") ==
+                "coord_descent" or th > 1 else "shotgun's one-thread") + f" sums over {th} block(s))")
+        if p.get("updater", "shotgun") == "shotgun" and th > 1:
+            line += ("; stock's shotgun above one thread updates the features in parallel without locks and does not "
+                     "repeat itself; SHIRA gives stock's coord_descent model at the same nthread")
+    doc = json.loads(export.zero_tree_json(obj, float(base), nf, 1, obj_json))
+    vals = np.concatenate([coef, np.array([bias], dtype=F32)]).astype(F32)
+    doc["learner"]["gradient_booster"] = {"model": {"boosted_rounds": int(rounds), "weights": [float(v) for v in vals]},
+                                          "name": "gblinear"}
+    return Booster(params, None, bytearray(json.dumps(doc, separators=(",", ":")).encode())), line
+
+
+def _train_any(params: Any, dtrain: Any, num_boost_round: int = 10, *, evals: Any = None, obj: Any = None,
+               maximize: Any = None, early_stopping_rounds: Any = None, evals_result: Any = None,
+               verbose_eval: Any = True, xgb_model: Any = None, callbacks: Any = None,
+               custom_metric: Any = None) -> Any:
     global last_backend
     assert dtrain is not None and params is not None
     kw = {"evals": evals, "obj": obj, "maximize": maximize, "early_stopping_rounds": early_stopping_rounds,
@@ -2777,6 +3737,24 @@ def train(params: Any, dtrain: Any, num_boost_round: int = 10, *, evals: Any = N
     ev = list(evals) if evals else []
     if version_reason() is not None:
         return _fallback(str(version_reason()), (params, dtrain, num_boost_round), kw)
+    if _dart_drop_reason(params, dtrain, int(num_boost_round), ev, kw) is None:
+        bst_d, line = _dart_drop_fit(params, dtrain, int(num_boost_round))
+        last_backend = "shira"
+        backend_history.append(last_backend)
+        LOG.info("shira.xgboost: %s", line)
+        return bst_d
+    if _mode() == "ordinary" and _exact_reason(params, dtrain, int(num_boost_round), ev, kw) is None:
+        sm_x, line = _exact_fit(params, dtrain, int(num_boost_round))
+        last_backend = "shira"
+        backend_history.append(last_backend)
+        LOG.info("shira.xgboost: %s", line)
+        return _final_booster(params, sm_x, dtrain, ev).reset()
+    if _gbl_reason(params, dtrain, int(num_boost_round), ev, kw) is None:
+        bst_l, line = _gbl_fit(params, dtrain, int(num_boost_round))
+        last_backend = "shira"
+        backend_history.append(last_backend)
+        LOG.info("shira.xgboost: booster gblinear on SHIRA: %s", line)
+        return bst_l
     if obj is not None and _custom_engine_reason(params, dtrain, int(num_boost_round), ev, kw) is None:
         sm_c, why_c = _custom_engine_fit(params, dtrain, int(num_boost_round), obj)
         if sm_c is not None:
@@ -2801,6 +3779,13 @@ def train(params: Any, dtrain: Any, num_boost_round: int = 10, *, evals: Any = N
             backend_history.append(last_backend)
             return bst
         LOG.info("shira.xgboost: the per-row start margin route does not apply: %s", why)
+    if _multi_vec_reason(params, dtrain, int(num_boost_round), ev, kw) is None:
+        bst, why = _guarded_route(_multi_vec_fit, params, dtrain, int(num_boost_round), ev, kw)
+        if bst is not None:
+            last_backend = "shira"
+            backend_history.append(last_backend)
+            return bst
+        LOG.info("shira.xgboost: the per-class intercept route does not apply: %s", why)
     if _aft_reason(params, dtrain, int(num_boost_round), ev, kw) is None:
         bst, why = _guarded_route(_aft_fit, params, dtrain, int(num_boost_round), kw)
         if bst is not None:
@@ -3318,8 +4303,12 @@ def _cv_matrix(params: Any, dtrain: Any, rounds: int, kw: dict[str, Any], score_
         return None
     if str(p.get("objective", "")).startswith("multi:"):
         return None
+    if _is_cat(dtrain):
+        return None
     run, why = _prepare(p, dtrain)
     if why or run is None or not first_read() or run.sm.num_class != 1 or run.sm.objective in ADAPTIVE:
+        return None
+    if run.sm.num_parallel != 1:
         return None
     if _first_read_reason(p, run, 0) is not None or _mono_vector(p, int(run.codes.shape[1])) is not None:
         return None
@@ -3343,7 +4332,7 @@ def _cv_matrix(params: Any, dtrain: Any, rounds: int, kw: dict[str, Any], score_
         margin = float(_fit.engine_base_margin(obj, float(base)))
         wk = np.zeros(n, dtype=F32)
         wk[tr] = w_all[tr]
-        runk = SimpleNamespace(sm=SimpleNamespace(objective=obj, num_class=1, base_margin=margin), y=run.y, w=wk)
+        runk = SimpleNamespace(sm=SimpleNamespace(objective=obj, num_class=1, base_margin=margin, num_parallel=1), y=run.y, w=wk)
         leaf = np.ascontiguousarray(_first_read_values(p, runk, ids, nl, None), dtype=F32)
         tes = te if score_sample else np.setdiff1d(np.asarray(te, dtype=np.int64), rows, assume_unique=False)
         if tes.size == 0:
@@ -3779,7 +4768,20 @@ class _SklearnRoutes:
             setattr(_sk, k, v)
 
 
-class XGBRegressor(_sk.XGBRegressor):
+def _adopt(bst: Any) -> Any:
+    if type(bst) is _core.Booster:
+        bst.__class__ = Booster
+        bst.__dict__.setdefault("shira_model", None)
+        bst.__dict__.setdefault("backend", "xgboost")
+    return bst
+
+
+class _AdoptBooster:
+    def get_booster(self) -> Any:
+        return _adopt(super().get_booster())
+
+
+class XGBRegressor(_AdoptBooster, _sk.XGBRegressor):
 
     def fit(self, X: Any, y: Any, **kwargs: Any) -> XGBRegressor:
         with _SklearnRoutes():
@@ -3787,7 +4789,7 @@ class XGBRegressor(_sk.XGBRegressor):
         return self
 
 
-class XGBClassifier(_sk.XGBClassifier):
+class XGBClassifier(_AdoptBooster, _sk.XGBClassifier):
 
     def fit(self, X: Any, y: Any, **kwargs: Any) -> XGBClassifier:
         with _SklearnRoutes():
@@ -3795,7 +4797,7 @@ class XGBClassifier(_sk.XGBClassifier):
         return self
 
 
-class XGBRFRegressor(_sk.XGBRFRegressor):
+class XGBRFRegressor(_AdoptBooster, _sk.XGBRFRegressor):
 
     def fit(self, X: Any, y: Any, **kwargs: Any) -> XGBRFRegressor:
         with _SklearnRoutes():
@@ -3803,7 +4805,7 @@ class XGBRFRegressor(_sk.XGBRFRegressor):
         return self
 
 
-class XGBRFClassifier(_sk.XGBRFClassifier):
+class XGBRFClassifier(_AdoptBooster, _sk.XGBRFClassifier):
 
     def fit(self, X: Any, y: Any, **kwargs: Any) -> XGBRFClassifier:
         with _SklearnRoutes():
@@ -3811,7 +4813,7 @@ class XGBRFClassifier(_sk.XGBRFClassifier):
         return self
 
 
-class XGBRanker(_sk.XGBRanker):
+class XGBRanker(_AdoptBooster, _sk.XGBRanker):
 
     def fit(self, X: Any, y: Any, **kwargs: Any) -> XGBRanker:
         with _SklearnRoutes():

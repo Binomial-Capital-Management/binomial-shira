@@ -40,23 +40,63 @@ def to_doc(borders: list, splits: list, leaves: list, classes: list | None = Non
            names: list[str] | None = None, leaf_weights: list | None = None, loss: str | None = None) -> dict:
     assert len(splits) == len(leaves) and 1 <= len(splits) <= MAX_TREES, "one leaf array per tree"
     assert leaf_weights is None or len(leaf_weights) == len(leaves)
+    dim = len(classes) if classes is not None and loss in ("MultiClass", "MultiClassOneVsAll") else 1
     offsets = np.concatenate([[0], np.cumsum([len(b) for b in borders])]).astype(np.int64)
     trees = []
     for t, (sp, lv) in enumerate(zip(splits, leaves)):
-        assert len(sp) <= MAX_DEPTH and len(lv) == 1 << len(sp), f"tree {t}: {len(lv)} leaves for depth {len(sp)}"
-        lw = [0] * len(lv) if leaf_weights is None else [float(v) for v in leaf_weights[t]]
+        assert len(sp) <= MAX_DEPTH and len(lv) == dim << len(sp), f"tree {t}: {len(lv)} leaf values for depth {len(sp)}"
+        lw = [0] * (1 << len(sp)) if leaf_weights is None else [float(v) for v in leaf_weights[t]]
         trees.append({"leaf_values": [float(v) for v in lv], "leaf_weights": lw,
                       "splits": [_split_json(borders, offsets, int(f), float(b)) for f, b in sp]})
     doc: dict[str, Any] = {"features_info": {"float_features": _float_features(borders, names)},
-                           "oblivious_trees": trees, "scale_and_bias": [1, [0]]}
+                           "oblivious_trees": trees, "scale_and_bias": [1, [0] * dim]}
     if classes is not None:
-        assert len(classes) == 2, "binary classifiers only"
+        assert len(classes) >= 2, "a classifier has two classes or more"
         doc["model_info"] = {"class_params": {
             "class_label_type": "Integer", "class_names": [int(c) for c in classes],
-            "class_to_label": [0, 1], "classes_count": 0}}
+            "class_to_label": list(range(len(classes))), "classes_count": 0}}
     if loss == "CrossEntropy":
         doc.setdefault("model_info", {})["params"] = {"loss_function": {"type": "CrossEntropy", "params": {}}}
     return doc
+
+
+def to_doc_trees(borders: list, trees: list, names: list[str] | None = None, has_nan: list | None = None) -> dict:
+    assert 1 <= len(trees) <= MAX_TREES
+    offsets = np.concatenate([[0], np.cumsum([len(b) for b in borders])]).astype(np.int64)
+    feats = _float_features(borders, names)
+    for f, ff in enumerate(feats):
+        nanf = bool(has_nan is not None and has_nan[f])
+        ff["has_nans"], ff["nan_value_treatment"] = nanf, "AsFalse" if nanf else "AsIs"
+    out = []
+    for t, root in enumerate(trees):
+        assert len(root) == 4, f"tree {t}: a tree of one leaf has no CatBoost form here"
+        stack, top = [(root, None, None)], None
+        made: dict[int, dict] = {}
+        steps = 0
+        while stack:
+            node, parent, side = stack.pop()
+            steps += 1
+            assert steps <= 1 << 17, "tree too large"
+            if len(node) == 2:
+                js = {"value": float(node[0]), "weight": float(node[1])}
+            else:
+                js = {"split": _split_json(borders, offsets, int(node[0]), float(node[1]))}
+                stack.append((node[2], js, "left"))
+                stack.append((node[3], js, "right"))
+            if parent is None:
+                top = js
+            else:
+                parent[side] = js
+        out.append(top)
+    return {"features_info": {"float_features": feats}, "trees": out, "scale_and_bias": [1, [0]]}
+
+
+def load_doc(model: Any, doc: dict) -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        path = Path(tmp) / "shira_model.json"
+        path.write_text(json.dumps(doc))
+        model._object._load_model(str(path), "json")
+    model._set_trained_model_attributes()
 
 
 def load_into(model: Any, doc: dict, leaves: list) -> None:
@@ -148,13 +188,30 @@ def predict_raw(x: np.ndarray, nan: list, splits: list, leaves: list) -> np.ndar
     return out
 
 
-def leaf_weights(x: np.ndarray, w: np.ndarray | None, doc: dict) -> list:
-    xf = np.ascontiguousarray(x, dtype=np.float32)
+def _leaf_weights_loop(xf: np.ndarray, w: np.ndarray | None, doc: dict) -> list:
     nan = [f["nan_value_treatment"] for f in doc["features_info"]["float_features"]]
     out = []
     for t in doc["oblivious_trees"]:
         sp = [(s["float_feature_index"], s["border"]) for s in t["splits"]]
         idx = leaf_index(xf, nan, sp)
         out.append(np.bincount(idx, weights=w, minlength=1 << len(sp)).astype(np.float64))
-    assert len(out) == len(doc["oblivious_trees"])
+    return out
+
+
+def leaf_weights(x: np.ndarray, w: np.ndarray | None, doc: dict, nthread: int | None = None) -> list:
+    xf = np.ascontiguousarray(x, dtype=np.float32)
+    trees = doc["oblivious_trees"]
+    try:
+        from shira_cpp import node_stats_cpp as ns
+
+        if nthread is None:
+            from . import _threads
+            budget = _threads.env_budget()
+            nthread = min(budget, _threads.performance_cores() or budget)
+        deep = max((len(t["splits"] or []) for t in trees), default=0) > 8
+        ids, nl = (ns.cat_oblivious_ids16 if deep else ns.cat_oblivious_ids)(xf, doc, int(nthread))
+        out = [np.bincount(ids[t], weights=w, minlength=int(nl[t])).astype(np.float64) for t in range(len(trees))]
+    except (AssertionError, KeyError, ValueError, IndexError, RuntimeError):
+        out = _leaf_weights_loop(xf, w, doc)
+    assert len(out) == len(trees)
     return out

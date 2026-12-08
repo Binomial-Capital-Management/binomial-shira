@@ -72,14 +72,14 @@ SUPPORTED: dict[str, Callable[[Any], bool]] = {
     "verbose": _anything, "silent": _anything, "logging_level": _anything, "metric_period": _anything,
     "allow_writing_files": _anything, "train_dir": _anything, "name": _anything, "used_ram_limit": _anything,
     "task_type": _is("CPU"),
-    "rsm": _is(1, 1.0), "min_data_in_leaf": _is(1), "model_shrink_rate": _is(0, 0.0),
+    "rsm": _num(0.0, 1.0, lo_open=True), "min_data_in_leaf": _is(1), "model_shrink_rate": _is(0, 0.0),
     "langevin": _is(False), "posterior_sampling": _is(False), "penalties_coefficient": _is(1, 1.0),
     "has_time": _is(False), "approx_on_full_history": _is(False),
     "leaf_estimation_backtracking": _is("AnyImprovement"), "scale_pos_weight": _is(1, 1.0),
     "best_model_min_trees": _is(1), "save_snapshot": _is(False),
 }
 ENGINE_OPTIONAL = ("random_score_type", "bagging_temperature", "subsample", "mvs_reg", "permutation_count",
-                   "fold_len_multiplier", "fold_permutation_block")
+                   "fold_len_multiplier", "fold_permutation_block", "rsm")
 
 
 def normalize(params: Any) -> tuple[dict[str, Any], str | None]:

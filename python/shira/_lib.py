@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import ctypes
+import threading
 import os
 import sys
 from pathlib import Path
@@ -54,6 +55,7 @@ _SIGS = {
     "shira_xgb_mode": ([], ctypes.c_int),
     "shira_xgb_mode_for": ([_I64, _I32], ctypes.c_int),
     "shira_xgb_base_score": ([_I32, _P, _P, _I64, _I32, ctypes.c_float, _P], ctypes.c_int),
+    "shira_xgb_multi_intercept": ([_P, _P, _I64, _I32, _I32, _I32, _P], ctypes.c_int),
 }
 
 
@@ -62,10 +64,43 @@ def lib_path() -> Path:
     if env:
         return Path(env)
     name = "libshira.dylib" if sys.platform == "darwin" else "libshira.so"
-    return Path(__file__).resolve().parents[2] / "lib" / name
+    base = Path(__file__).resolve().parents[2] / "lib"
+    if sys.platform.startswith("linux"):
+        v4 = base / "glibc-hwcaps" / "x86-64-v4" / name
+        if v4.exists() and _cpu_has_v4():
+            return v4
+    return base / name
+
+
+_V4_FLAGS = ("avx512f", "avx512bw", "avx512cd", "avx512dq", "avx512vl")
+
+
+def _cpu_has_v4() -> bool:
+    if "-AVX512F" in os.environ.get("GLIBC_TUNABLES", ""):
+        return False
+    try:
+        with open("/proc/cpuinfo", encoding="ascii", errors="replace") as fh:
+            for line in fh:
+                if line.startswith("flags"):
+                    have = set(line.split(":", 1)[1].split())
+                    return all(f in have for f in _V4_FLAGS)
+    except OSError:
+        return False
+    return False
+
+
+_LIB_LOCK = threading.Lock()
 
 
 def lib() -> ctypes.CDLL:
+    global _LIB
+    if _LIB is not None:
+        return _LIB
+    with _LIB_LOCK:
+        return _lib_locked()
+
+
+def _lib_locked() -> ctypes.CDLL:
     global _LIB
     if _LIB is None:
         path = lib_path()
@@ -146,7 +181,7 @@ def _route_gemm(handle: ctypes.CDLL) -> None:
 
 
 _SHIM = ("ddot_", "dgelsd_", "dgemm_", "dgemv_", "dgesdd_", "dnrm2_", "dpotrf_", "dpotrs_", "dsyevd_", "dsyevr_",
-         "dsygvd_", "dsyrk_", "dtrtrs_", "dgeqrf_",
+         "dsygvd_", "dsyrk_", "dtrtrs_", "dgeqrf_", "dsytrf_", "dsytrs_", "dsycon_", "dpotri_",
          "openblas_get_num_threads", "openblas_set_num_threads")
 
 

@@ -26,6 +26,7 @@ LOG_LINK = {"count:poisson", "reg:tweedie", "reg:gamma", "survival:cox"}
 KEYS = {"_shira_etas",
         "_shira_start_margin", "_shira_eval_start_margin",
         "_shira_base_margin",
+        "num_parallel_tree",
         "objective", "max_depth", "eta", "learning_rate", "lambda", "reg_lambda", "alpha", "reg_alpha",
         "gamma", "min_split_loss", "min_child_weight", "max_delta_step", "base_score", "max_bin",
         "tree_method", "nthread", "seed", "subsample", "colsample_bytree", "colsample_bylevel",
@@ -54,7 +55,14 @@ class Opts(ctypes.Structure):
                 ("out_cover", _P), ("out_gain", _P), ("out_bw", _P),
                 ("grad_cb", GRADFN), ("grad_ctx", _P),
                 ("etas", _P),
-                ("start_margin", _P), ("eval_start_margin", _P)]
+                ("start_margin", _P), ("eval_start_margin", _P),
+                ("num_parallel_tree", _I32),
+                ("sampling_method", _I32)]
+
+
+class CodedMatrix(ctypes.Structure):
+    _fields_ = [("data", _P), ("rows", _I64), ("cols", _I32), ("bits", _I32), ("row_bytes", _I64), ("table", _I32),
+                ("missing_code", _I32)]
 
 
 def _lib() -> ctypes.CDLL:
@@ -68,6 +76,9 @@ def _lib() -> ctypes.CDLL:
         lib.shira_train_xgb_opts_c8.restype = ctypes.c_int
         lib.shira_train_xgb_opts_c8.argtypes = [_P, _I64, _I32, _P, _P, _P, _P, _I32, _P, _P, _I32, _I32,
                                                 _P, _P, _P, _P, ctypes.POINTER(Opts)]
+        lib.shira_train_xgb_coded.restype = ctypes.c_int
+        lib.shira_train_xgb_coded.argtypes = [ctypes.POINTER(CodedMatrix), _P, _P, _P, _P, _I32, _P, _P, _I32, _I32,
+                                              _P, _P, _P, _P, ctypes.POINTER(Opts)]
         lib.shira_train_xgb_raw.restype = ctypes.c_int
         lib.shira_train_xgb_raw.argtypes = [_P, _I64, _I32, _I32, _P, _P, _P, _I32, _P, _P, _I32, _I32,
                                             _P, _P, _P, _P, ctypes.POINTER(Opts), _P, _P, _P]
@@ -118,7 +129,7 @@ def _check(p: dict) -> str:
     obj = p.get("objective", "reg:squarederror")
     assert obj in OBJ, f"objective {obj} not supported"
     assert p.get("tree_method", "hist") == "hist", "tree_method must be hist"
-    assert p.get("sampling_method", "uniform") == "uniform", "only uniform sampling"
+    assert p.get("sampling_method", "uniform") in ("uniform", "gradient_based"), "uniform or gradient_based sampling"
     assert "base_score" in p, "base_score is required (intercept estimation is not reproduced)"
     if obj == "reg:quantileerror":
         qa = p.get("quantile_alpha", 0.5)
@@ -187,6 +198,9 @@ def _opts(p: dict, obj: str, nf: int, weight, keep: list) -> Opts:
         keep.append(w)
         o.weight = w.ctypes.data
     o.num_class = int(p.get("num_class", 1))
+    o.num_parallel_tree = int(p.get("num_parallel_tree", 1))
+    o.sampling_method = 1 if p.get("sampling_method", "uniform") == "gradient_based" else 0
+    assert 1 <= o.num_parallel_tree <= 1024
     o.grow_policy = 1 if p.get("grow_policy", "depthwise") == "lossguide" else 0
     assert p.get("grow_policy", "depthwise") in ("depthwise", "lossguide")
     o.max_leaves = int(p.get("max_leaves", 0))
@@ -316,16 +330,17 @@ def train(params: dict, codes: np.ndarray, nbf: np.ndarray, y: np.ndarray, folds
     lo = np.array([a for a, _ in folds], dtype=np.int64)
     hi = np.array([b for _, b in folds], dtype=np.int64)
     k, C, maxn = len(folds), int(o.num_class), maxn_of(params)
-    out["nodes"] = np.zeros((k, rounds * C, maxn, 5), dtype=np.int32)
-    out["leaf"] = np.zeros((k, rounds * C, maxn), dtype=F32)
-    out["count"] = np.zeros((k, rounds * C), dtype=np.int32)
+    TP = C * int(o.num_parallel_tree or 1)
+    out["nodes"] = np.zeros((k, rounds * TP, maxn, 5), dtype=np.int32)
+    out["leaf"] = np.zeros((k, rounds * TP, maxn), dtype=F32)
+    out["count"] = np.zeros((k, rounds * TP), dtype=np.int32)
     out["pred"] = np.zeros((k, C, n), dtype=F32)
-    out["cover"] = np.zeros((k, rounds * C, maxn), dtype=F32)
-    out["gain"] = np.zeros((k, rounds * C, maxn), dtype=F32)
+    out["cover"] = np.zeros((k, rounds * TP, maxn), dtype=F32)
+    out["gain"] = np.zeros((k, rounds * TP, maxn), dtype=F32)
     o.out_cover, o.out_gain = out["cover"].ctypes.data, out["gain"].ctypes.data
-    out["bw"] = np.zeros((k, rounds * C, maxn), dtype=F32)
+    out["bw"] = np.zeros((k, rounds * TP, maxn), dtype=F32)
     o.out_bw = out["bw"].ctypes.data
-    _cat_opts(o, params, cat_features, nbf32, (k, rounds * C, maxn), keep, out)
+    _cat_opts(o, params, cat_features, nbf32, (k, rounds * TP, maxn), keep, out)
     err: list = []
     if grad_fn is not None:
         assert k == 1 and C == 1 and evals is None and group_ptr is None, "custom objective: one fold, one output"
@@ -343,6 +358,50 @@ def train(params: dict, codes: np.ndarray, nbf: np.ndarray, y: np.ndarray, folds
     if rc != 0:
         raise RuntimeError(f"shira_train_xgb_opts failed rc={rc} (-1 refused input, -2 engine check)")
     out["num_class"] = C
+    out["trees_per_round"] = TP
+    return out
+
+
+def train_coded(params: dict, codes: np.ndarray, coded: dict, y: np.ndarray, folds: list[tuple[int, int]], rounds: int,
+                threads: int = 4) -> dict:
+    obj = _check(params)
+    bits, K = int(coded["bits"]), int(coded["cols"])
+    assert bits == 4, "train_coded takes the 4-bit TurboQuant matrix; exact 8-bit codes go through train()"
+    c = codes if (codes.dtype == np.uint8 and codes.flags.c_contiguous) else np.ascontiguousarray(codes, dtype=np.uint8)
+    n = int(c.shape[0])
+    assert c.shape == (n, (K + 1) // 2), "packed 4-bit codes: n x ceil(K / 2)"
+    nbf = np.full(K, 16, dtype=np.int32)
+    yy = np.ascontiguousarray(y, dtype=F32)
+    assert yy.size == n and folds and 0 < rounds <= 100000 and 1 <= threads <= 64
+    keep: list = []
+    rec_d, rec_i = _rec(params, obj, threads)
+    o = _opts(params, obj, K, None, keep)
+    out: dict = {}
+    _eval_opts(o, None, 0, len(folds), rounds, keep, out)
+    _rank_opts(o, params, obj, None, n, keep)
+    lo = np.array([a for a, _ in folds], dtype=np.int64)
+    hi = np.array([b for _, b in folds], dtype=np.int64)
+    k, C, maxn = len(folds), int(o.num_class), maxn_of(params)
+    TP = C * int(o.num_parallel_tree or 1)
+    out["nodes"] = np.zeros((k, rounds * TP, maxn, 5), dtype=np.int32)
+    out["leaf"] = np.zeros((k, rounds * TP, maxn), dtype=F32)
+    out["count"] = np.zeros((k, rounds * TP), dtype=np.int32)
+    out["pred"] = np.zeros((k, C, n), dtype=F32)
+    out["cover"] = np.zeros((k, rounds * TP, maxn), dtype=F32)
+    out["gain"] = np.zeros((k, rounds * TP, maxn), dtype=F32)
+    o.out_cover, o.out_gain = out["cover"].ctypes.data, out["gain"].ctypes.data
+    out["bw"] = np.zeros((k, rounds * TP, maxn), dtype=F32)
+    o.out_bw = out["bw"].ctypes.data
+    _cat_opts(o, params, None, nbf, (k, rounds * TP, maxn), keep, out)
+    cm = CodedMatrix(c.ctypes.data, n, K, 4, (K + 1) // 2, int(coded.get("table", 1)), int(coded.get("missing", 8)))
+    rc = _lib().shira_train_xgb_coded(ctypes.byref(cm), nbf.ctypes.data, yy.ctypes.data, lo.ctypes.data,
+                                      hi.ctypes.data, k, rec_d.ctypes.data, rec_i.ctypes.data, rounds, threads,
+                                      out["nodes"].ctypes.data, out["leaf"].ctypes.data, out["count"].ctypes.data,
+                                      out["pred"].ctypes.data, ctypes.byref(o))
+    if rc != 0:
+        raise RuntimeError(f"shira_train_xgb_coded failed rc={rc} (-1 refused input, -2 engine check)")
+    out["num_class"] = C
+    out["trees_per_round"] = TP
     return out
 
 
@@ -407,10 +466,11 @@ def train_raw(params: dict, x: np.ndarray, y: np.ndarray, folds: list[tuple[int,
     lo = np.array([a for a, _ in folds], dtype=np.int64)
     hi = np.array([b for _, b in folds], dtype=np.int64)
     k, C, maxn = len(folds), int(o.num_class), maxn_of(params)
-    out = {"nodes": np.zeros((k, rounds * C, maxn, 5), dtype=np.int32), "leaf": np.zeros((k, rounds * C, maxn), dtype=F32),
-           "count": np.zeros((k, rounds * C), dtype=np.int32), "pred": np.zeros((k, C, n), dtype=F32),
+    TP = C * int(o.num_parallel_tree or 1)
+    out = {"nodes": np.zeros((k, rounds * TP, maxn, 5), dtype=np.int32), "leaf": np.zeros((k, rounds * TP, maxn), dtype=F32),
+           "count": np.zeros((k, rounds * TP), dtype=np.int32), "pred": np.zeros((k, C, n), dtype=F32),
            "ptrs": np.zeros(nf + 1, dtype=np.uint32), "values": np.zeros(nf * max_bin, dtype=F32),
-           "min": np.zeros(nf, dtype=F32), "num_class": C}
+           "min": np.zeros(nf, dtype=F32), "num_class": C, "trees_per_round": TP}
     rc = _lib().shira_train_xgb_raw(xx.ctypes.data, n, nf, max_bin, yy.ctypes.data, lo.ctypes.data, hi.ctypes.data, k,
                                     rec_d.ctypes.data, rec_i.ctypes.data, rounds, threads, out["nodes"].ctypes.data,
                                     out["leaf"].ctypes.data, out["count"].ctypes.data, out["pred"].ctypes.data,

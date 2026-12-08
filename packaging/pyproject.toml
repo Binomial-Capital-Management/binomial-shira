@@ -5,7 +5,7 @@ backend-path = ["build_backend"]
 
 [project]
 name = "shira"
-version = "0.1.0"
+version = "0.2.0"
 description = "Drop-in, faster scikit-learn, XGBoost, LightGBM and CatBoost."
 readme = "README.md"
 requires-python = ">=3.13,<3.14"

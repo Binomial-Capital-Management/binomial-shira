@@ -51,7 +51,7 @@ def _sample_threads(option: str, th: int, features: int) -> int:
 
 
 def fixed_rows(features: int, option: str = "", rows: int = 0) -> int | None:
-    assert option in ("", "mono", "linear")
+    assert option in ("", "mono", "linear", "rf")
     v = os.environ.get("SHIRA_LGB_FIRST_READ_ROWS", "").strip()
     if not v:
         if _mode() == "first_read_auto":
@@ -65,6 +65,14 @@ def fixed_rows(features: int, option: str = "", rows: int = 0) -> int | None:
         if small and _machine.value("lgb_first_read_small_min_rows", features) <= rows < _machine.value(
                 "lgb_first_read_small_below_rows", features):
             m = small
+        if option == "mono" and rows:
+            cut = _machine.value("lgb_first_read_mono_small_below_rows", features)
+            sm = _machine.value("lgb_first_read_rows_mono_small", features)
+            md = _machine.value("lgb_first_read_rows_mono_mid", features)
+            if sm and rows < cut:
+                m = sm
+            elif md and cut <= rows < _machine.value("lgb_first_read_mono_mid_below_rows", features):
+                m = md
         return m
     if not v.isdigit() or int(v) < 1000:
         raise ValueError(f"SHIRA_LGB_FIRST_READ_ROWS={v!r}: a whole number of rows, at least 1000")
@@ -561,6 +569,16 @@ def _fit_linear_own(plan: SimpleNamespace, cfg: dict, rows: np.ndarray, th_s: in
     if int(np.min(sm.nleaves)) < 2:
         raise _fit.Unsupported("a tree of the sample fit has one leaf")
     t1 = time.perf_counter()
+    kx = _keep_sample_x(int(tr.x.shape[1]))
+    if kx > 0 and n <= kx * int(rows.size):
+        assert getattr(sm, "linear", None) is not None and sm.grower == "shira", "the sample fit has no linear leaves"
+        first_read_log.append({"n": n, "m": int(rows.size), "grower": "shira", "linear": True, "threads": th,
+                               "t_shapes": t1 - t0, "t_ids": 0.0, "t_values": 0.0, "kept_sample_models": True})
+        line = (f"fitted the first-read way (SHIRA's default): linear_tree: the model grown with linear leaves by SHIRA's "
+                f"engine at {th_s} threads on a stride sample of {rows.size} of {n} rows, kept as it is (rows <= "
+                f"{kx} x the sample: lgb_linear_keep_sample_x; not stock's trees; accuracy depends on the data) "
+                f"({time.perf_counter() - t0:.2f} s); SHIRA_LGB_MODE=ordinary turns it off")
+        return sm, line
     ids, nl = _leaf_ids(sm, tr.x, th)
     t2 = time.perf_counter()
     T, lmax = int(nl.size), int(nl.max())
@@ -576,11 +594,7 @@ def _fit_linear_own(plan: SimpleNamespace, cfg: dict, rows: np.ndarray, th_s: in
         fptr[t, int(nl[t]) + 1:] = len(feats)
     lfeat = np.array(feats if feats else [0], dtype=np.int32)
     init = _init(0, tr.y, tr.w, bool(cfg["boost_from_average"]))
-    leaf32, const, coeff, pred = product_cpp.linear_values(
-        ids, nl, tr.x, fptr, lfeat, tr.y.astype(np.float32), init, OBJ[0], eta=float(cfg["learning_rate"]),
-        reg_lambda=float(cfg["lambda_l2"]), min_child_weight=float(cfg["min_sum_hessian_in_leaf"]),
-        linear_lambda=float(plan.rs.cfg.get("linear_lambda", "0")), weight=None if tr.w is None else tr.w.astype(np.float32),
-        nthread=th)
+    leaf32, const, coeff, pred, vnote = _lin_values(plan, cfg, ids, nl, fptr, lfeat, init, th)
     leaf = np.zeros(sm.leaf.shape, dtype=np.float64)
     leaf[:, :leaf32.shape[1]] = leaf32
     cst = np.zeros(sm.leaf.shape, dtype=np.float64)
@@ -591,14 +605,59 @@ def _fit_linear_own(plan: SimpleNamespace, cfg: dict, rows: np.ndarray, th_s: in
     sm.init = np.array([init], dtype=np.float64)
     sm.leaf, sm.scores = leaf, pred.astype(np.float64)
     sm.stats = _all_row_stats(sm, ids, nl, leaf, th)
-    sm.linear = (cst, fptr, lfeat, coeff)
+    cap = int(sm.leaf.shape[1])
+    fp = np.repeat(fptr[:, -1:], cap + 1, axis=1)
+    fp[:, :fptr.shape[1]] = fptr
+    sm.linear = (cst, fp, lfeat, coeff)
     first_read_log.append({"n": n, "m": int(rows.size), "grower": "shira", "linear": True, "threads": th,
                            "t_shapes": t1 - t0, "t_ids": t2 - t1, "t_values": time.perf_counter() - t2})
-    line = (f"fitted the first-read way (SHIRA's default): linear_tree: tree shapes grown by SHIRA's engine at {th_s} threads on "
+    line = (f"fitted the first-read way (SHIRA's default): linear_tree: tree shapes grown with linear leaves by SHIRA's engine at {th_s} threads on "
             f"a stride sample of {rows.size} of {n} rows (not stock's trees; accuracy depends on the data), every leaf's linear model "
             f"(on its path's features) solved on all {n} rows ({time.perf_counter() - t0:.2f} s); SHIRA_LGB_MODE=ordinary turns "
-            f"it off")
+            f"it off" + vnote)
     return sm, line
+
+
+def _keep_sample_x(features: int) -> int:
+    env = os.environ.get("SHIRA_LGB_LINEAR_KEEP_X", "").strip()
+    v = int(env) if env.isdigit() else int(_machine.value("lgb_linear_keep_sample_x", features))
+    assert 0 <= v <= 64, f"lgb_linear_keep_sample_x {v}"
+    return v
+
+
+def _value_rows(n: int, features: int) -> np.ndarray | None:
+    env = os.environ.get("SHIRA_LGB_LINEAR_VALUE_ROWS", "").strip()
+    v = int(env) if env.isdigit() else _machine.value("lgb_linear_value_rows", features)
+    assert v >= 1 and n >= 1
+    if n <= v:
+        return None
+    return (n - 1) * np.arange(v, dtype=np.int64) // max(1, v - 1)
+
+
+def _lin_values(plan: SimpleNamespace, cfg: dict, ids: np.ndarray, nl: np.ndarray, fptr: np.ndarray, feats: np.ndarray,
+                init: float, th: int) -> tuple:
+    tr = plan.tr
+    v = _value_rows(int(tr.x.shape[0]), int(tr.x.shape[1]))
+    x32 = _x32(tr)
+    y = tr.y.astype(np.float32)
+    w = None if tr.w is None else tr.w.astype(np.float32)
+    note = ""
+    if v is not None:
+        ids, x32, y = np.ascontiguousarray(ids[:, v]), np.ascontiguousarray(x32[v]), y[v]
+        w = None if w is None else w[v]
+        note = f"; the leaf models solved on a stride sample of {v.size} rows (lgb_linear_value_rows)"
+    out = product_cpp.linear_values(ids, nl, x32, fptr, feats, y, init, OBJ[0], eta=float(cfg["learning_rate"]),
+                                    reg_lambda=float(cfg["lambda_l2"]), min_child_weight=float(cfg["min_sum_hessian_in_leaf"]),
+                                    linear_lambda=float(plan.rs.cfg.get("linear_lambda", "0")), weight=w, nthread=th)
+    assert len(out) == 4
+    return (*out, note)
+
+
+def _x32(tr: Any) -> np.ndarray:
+    d = getattr(getattr(tr, "ds", None), "data", None)
+    if isinstance(d, np.ndarray) and d.dtype == np.float32 and d.shape == tr.x.shape and d.flags.c_contiguous:
+        return d
+    return np.ascontiguousarray(tr.x, dtype=np.float32)
 
 
 def fit_linear(plan: SimpleNamespace) -> tuple[Any, str] | None:
@@ -627,17 +686,14 @@ def fit_linear(plan: SimpleNamespace) -> tuple[Any, str] | None:
     text = bst.model_to_string()
     fptr, feats = _linear_lists(text, int(nl.size), int(nl.max()))
     init = _init(0, tr.y, tr.w, bool(cfg["boost_from_average"]))
-    leaf, const, coeff, _ = product_cpp.linear_values(
-        ids, nl, tr.x, fptr, feats, tr.y.astype(np.float32), init, OBJ[0], eta=float(cfg["learning_rate"]),
-        reg_lambda=float(cfg["lambda_l2"]), min_child_weight=float(cfg["min_sum_hessian_in_leaf"]),
-        linear_lambda=float(plan.rs.cfg.get("linear_lambda", "0")), weight=None if tr.w is None else tr.w.astype(np.float32),
-        nthread=th)
+    leaf, const, coeff, _, vnote = _lin_values(plan, cfg, ids, nl, fptr, feats, init, th)
     out = _linear_text(text, nl, leaf, const, coeff, fptr, init)
     first_read_log.append({"n": n, "m": int(rows.size), "grower": "stock", "linear": True, "threads": th,
                            "t_shapes": t1 - t0, "t_ids": t2 - t1, "t_values": time.perf_counter() - t2})
     line = (f"fitted the first-read way (SHIRA's default): linear_tree shapes and leaf feature lists grown by stock LightGBM "
             f"at {th} threads on a stride sample of {rows.size} of {n} rows (not stock's trees; accuracy depends on the data), every "
-            f"leaf's linear model solved on all {n} rows ({time.perf_counter() - t0:.2f} s); SHIRA_LGB_MODE=ordinary turns it off")
+            f"leaf's linear model solved on all {n} rows ({time.perf_counter() - t0:.2f} s); SHIRA_LGB_MODE=ordinary turns it off"
+            + vnote)
     return out, line
 
 
@@ -1365,12 +1421,22 @@ def fit(plan: SimpleNamespace) -> tuple[Any, str] | None:
     th_s = int(os.environ.get("SHIRA_LGB_FIRST_READ_SAMPLE_THREADS", th_s))
     t0 = time.perf_counter()
     rf = bool(getattr(plan, "rf", False))
-    m = fixed_rows(int(plan.tr.x.shape[1]), "mono" if getattr(plan, "mono", None) is not None else "",
+    opt = "rf" if getattr(plan, "rf_engine", False) else "mono" if getattr(plan, "mono", None) is not None else ""
+    m = fixed_rows(int(plan.tr.x.shape[1]), opt,
                    0 if (rf or plan.tr.cat or stop is not None) else int(n))
     if getattr(plan, "shape_route", None) and m is not None and m >= n:
         floor = _machine.value("lgb_small_floor_rows", int(plan.tr.x.shape[1]))
         m = max(floor, n * _machine.value("lgb_small_sample_pct", int(plan.tr.x.shape[1])) // 100) if n > floor else m
-    if rf or getattr(plan, "mono", None) is not None:
+    if plan.tr.cat and not rf and stop is None and m is not None:
+        cs = _machine.value("lgb_first_read_rows_cat_small", int(plan.tr.x.shape[1]))
+        if cs and n < _machine.value("lgb_first_read_cat_small_below_rows", int(plan.tr.x.shape[1])):
+            m = min(m, cs)
+    mono_on = getattr(plan, "mono", None) is not None
+    if mono_on and (m is None or m >= n) and not getattr(plan, "mono_exact_why", None):
+        LOG.info("shira.lightgbm: first_read not applied: monotone constraints at or below the sample size run the "
+                 "exact engine")
+        return None
+    if rf or mono_on:
         m = n if (m is None or m >= n) else m
     elif m is None:
         if int(cfg["objective"]) in OBJ_L3 or int(cfg["objective"]) in (2, 4, 6) or _lgbg_kind(cfg):

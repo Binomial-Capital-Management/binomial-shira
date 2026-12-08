@@ -9,7 +9,8 @@ import numpy as np
 
 LOG = logging.getLogger("shira.sklearn")
 FAMILIES = ("RandomForestRegressor", "ExtraTreesRegressor", "RandomForestClassifier", "ExtraTreesClassifier",
-            "DecisionTreeRegressor", "ExtraTreeRegressor", "DecisionTreeClassifier", "ExtraTreeClassifier")
+            "DecisionTreeRegressor", "ExtraTreeRegressor", "DecisionTreeClassifier", "ExtraTreeClassifier",
+            "BaggingRegressor", "BaggingClassifier")
 CLF_CRITERIA = ("gini", "entropy", "log_loss")
 REG_CRITERIA = ("squared_error", "friedman_mse", "poisson", "absolute_error")
 PILOT_TREES = 6
@@ -144,6 +145,32 @@ def fit_args(args: tuple, kwargs: dict) -> tuple | None:
     return (X, y, w) if bool(np.isfinite(w).all()) and float(w.min()) >= 0.0 and float(w.sum()) > 0.0 else None
 
 
+BAGGING = ("BaggingRegressor", "BaggingClassifier")
+
+
+def tree_params(est: Any) -> Any:
+    if type(est).__name__ not in BAGGING:
+        return est
+    from . import _sk_dropin_bagging as _bag
+
+    out = _bag.inner(est)
+    assert hasattr(out, "criterion")
+    return out
+
+
+def _bagging_why_not(est: Any, features: int, w: Any) -> str | None:
+    assert features >= 1
+    mf = est.max_features
+    cols = mf if isinstance(mf, (int, np.integer)) and not isinstance(mf, bool) else int(float(mf) * features)
+    if est.bootstrap_features or max(1, int(cols)) != features:
+        return "Bagging: the trees see a subset of the columns (max_features / bootstrap_features)"
+    if est.oob_score:
+        return "Bagging: oob_score=True"
+    if w is not None:
+        return "Bagging: sample_weight (stock draws its rows with choice)"
+    return None
+
+
 def why_not(est: Any, name: str, args: tuple, kwargs: dict) -> str | None:
     if not mode_on():
         return "SHIRA_FOREST_MODE=ordinary"
@@ -154,9 +181,14 @@ def why_not(est: Any, name: str, args: tuple, kwargs: dict) -> str | None:
         return "fit arguments, X, y or sample_weight outside the first read"
     X = xyw[0]
     clf = name.endswith("Classifier")
-    if est.criterion not in (CLF_CRITERIA if clf else REG_CRITERIA):
-        return f"criterion {est.criterion!r}"
-    if est.criterion == "absolute_error" and (xyw[2] is not None or est.monotonic_cst is not None):
+    if name in BAGGING:
+        why = _bagging_why_not(est, int(X.shape[1]), xyw[2])
+        if why:
+            return why
+    tp = tree_params(est)
+    if tp.criterion not in (CLF_CRITERIA if clf else REG_CRITERIA):
+        return f"criterion {tp.criterion!r}"
+    if tp.criterion == "absolute_error" and (xyw[2] is not None or tp.monotonic_cst is not None):
         return "criterion 'absolute_error' with sample weights or monotonic constraints (not yet)"
     held = len(getattr(est, "estimators_", ())) if getattr(est, "warm_start", False) else 0
     if held and int(est.n_estimators) <= held:
@@ -360,6 +392,7 @@ def resolve_classes(est: Any, X: np.ndarray, yk: np.ndarray, threads: int, w: np
     from shira_cpp import node_stats_cpp
 
     trees = trees_of(est)[first:]
+    tp = tree_params(est)
     K = int(np.asarray(est.classes_).size)
     assert trees and K >= 2 and all(t.n_outputs == 1 and t.value.shape[2] == K for t in trees)
     x32 = np.ascontiguousarray(X, dtype=np.float32)
@@ -377,9 +410,9 @@ def resolve_classes(est: Any, X: np.ndarray, yk: np.ndarray, threads: int, w: np
         for k in range(K - 1):
             frac[has, k] = parts[k][t][has] / tot[has]
         frac[has, K - 1] = np.maximum(1.0 - frac[has, :K - 1].sum(axis=1), 0.0)
-        tr.impurity[:] = np.maximum(_impurity(frac, est.criterion), 0.0)
-        if est.monotonic_cst is not None:
-            frac[:, 0] = _mono_values(tr, frac[:, 0], -np.asarray(est.monotonic_cst, dtype=np.int64))
+        tr.impurity[:] = np.maximum(_impurity(frac, tp.criterion), 0.0)
+        if tp.monotonic_cst is not None:
+            frac[:, 0] = _mono_values(tr, frac[:, 0], -np.asarray(tp.monotonic_cst, dtype=np.int64))
             frac[:, 1] = 1.0 - frac[:, 0]
         tr.value[:, 0, :] = frac
         tr.n_node_samples[:] = cnt.astype(np.int64)
@@ -395,13 +428,14 @@ def resolve(est: Any, X: np.ndarray, y: np.ndarray, threads: int, w: np.ndarray 
     trees = trees_of(est)[first:]
     assert trees and all(t.n_outputs == 1 for t in trees)
     x32 = np.ascontiguousarray(X, dtype=np.float32)
-    if est.criterion == "absolute_error":
+    tp = tree_params(est)
+    if tp.criterion == "absolute_error":
         _resolve_median(trees, x32, np.asarray(y, dtype=np.float64), threads)
         return
     ow, owy, owy2 = node_stats_cpp.node_stats(trees, x32, np.asarray(y, dtype=np.float64), w, threads)
     rows = ow if w is None else _row_counts(trees, x32, threads)
     ylogy = None
-    if est.criterion == "poisson":
+    if tp.criterion == "poisson":
         yv = np.asarray(y, dtype=np.float64)
         ylogy = node_stats_cpp.node_stats(trees, x32, np.where(yv > 0.0, yv * np.log(np.where(yv > 0.0, yv, 1.0)), 0.0),
                                           w, threads)[1]
@@ -417,9 +451,9 @@ def resolve(est: Any, X: np.ndarray, y: np.ndarray, threads: int, w: np.ndarray 
             t.impurity[ok] = np.maximum((ylogy[i][ok] - np.log(sy[ok] / tot[ok]) * sy[ok]) / tot[ok], 0.0)
         t.n_node_samples[:] = cnt.astype(np.int64)
         t.weighted_n_node_samples[:] = tot
-        if est.monotonic_cst is not None:
+        if tp.monotonic_cst is not None:
             t.value[:, 0, 0] = _mono_values(t, np.array(t.value[:, 0, 0], dtype=np.float64),
-                                            np.asarray(est.monotonic_cst, dtype=np.int64))
+                                            np.asarray(tp.monotonic_cst, dtype=np.int64))
 
 
 def _resolve_median(trees: list, x32: np.ndarray, y: np.ndarray, threads: int) -> None:

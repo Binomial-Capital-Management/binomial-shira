@@ -95,9 +95,10 @@ def tree_block(m: FoldModel, t: int) -> str:
 
 
 def _blocks(m: FoldModel, n_trees: int) -> tuple[str, list[int]]:
-    plain = (m.bin2cat is None or all(b is None for b in m.bin2cat)) and getattr(m, "linear", None) is None
+    has_cat = m.bin2cat is not None and any(b is not None for b in m.bin2cat)
+    linear = getattr(m, "linear", None) is not None
     stats = None if m.stats is None else np.asarray(m.stats)
-    if not plain or (stats is not None and (stats.ndim != 2 or stats.dtype == object)):
+    if (linear and has_cat) or (stats is not None and (stats.ndim != 2 or stats.dtype == object)):
         blocks = [tree_block(m, t) for t in range(n_trees)]
         return "".join(blocks), [len(b) for b in blocks]
     from shira_cpp import lgb_cpp
@@ -110,7 +111,68 @@ def _blocks(m: FoldModel, n_trees: int) -> tuple[str, list[int]]:
         shrink = np.where(biased | bool(m.average), 1.0, float(m.learning_rate))
     text, sizes = lgb_cpp.tree_text(nl, m.nodes, m.default_left, m.leaf, m.gain, stats, shrink, m.upper, m.missing_type)
     assert len(sizes) == n_trees
+    if has_cat:
+        return _cat_patch(m, n_trees, text, sizes.tolist())
+    if linear:
+        return _lin_patch(m, n_trees, text, sizes.tolist())
     return text, sizes.tolist()
+
+
+def _lin_patch(m: FoldModel, n_trees: int, text: str, sizes: list[int]) -> tuple[str, list[int]]:
+    from shira_cpp import lgb_cpp
+    const, fptr, lfeat, coeff = m.linear
+    lin = lgb_cpp.linear_lines(np.asarray(m.nleaves[:n_trees]), np.asarray(const), np.asarray(fptr), lfeat, coeff)
+    out, new_sizes, pos = [], [], 0
+    for t in range(n_trees):
+        blk = text[pos:pos + sizes[t]]
+        pos += sizes[t]
+        k = blk.find("\nis_linear=0\n")
+        assert k > 0 and blk.count("\nis_linear=0\n") == 1
+        blk = blk[:k + 1] + lin[t] + blk[k + len("\nis_linear=0\n"):]
+        out.append(blk)
+        new_sizes.append(len(blk))
+    assert pos == len(text)
+    return "".join(out), new_sizes
+
+
+def _cat_patch(m: FoldModel, n_trees: int, text: str, sizes: list[int]) -> tuple[str, list[int]]:
+    iscat = np.array([b is not None for b in m.bin2cat], dtype=bool)
+    out, new_sizes, pos = [], [], 0
+    for t in range(n_trees):
+        blk = text[pos:pos + sizes[t]]
+        pos += sizes[t]
+        ni = int(m.nleaves[t]) - 1
+        feat = m.nodes[t, :ni, 0].astype(np.int64) if ni > 0 else np.zeros(0, dtype=np.int64)
+        idx = np.flatnonzero(iscat[feat]) if ni > 0 else feat
+        if idx.size == 0:
+            out.append(blk)
+            new_sizes.append(len(blk))
+            continue
+        lines = blk.split("\n")
+        assert lines[2] == "num_cat=0" and lines[5].startswith("threshold=") and lines[6].startswith("decision_type=")
+        assert lines[14].startswith("internal_count=") and lines[15] == "is_linear=0"
+        thr, dec = lines[5][10:].split(" "), lines[6][14:].split(" ")
+        bounds, words = [0], []
+        for i in idx.tolist():
+            f = int(feat[i])
+            bits = m.cat[t, i]
+            cats = [int(m.bin2cat[f][b]) for b in range(len(m.bin2cat[f])) if (int(bits[b >> 5]) >> (b & 31)) & 1]
+            cats = [c for c in cats if c >= 0]
+            w = [0] * ((max(cats) // 32 + 1) if cats else 1)
+            for c in cats:
+                w[c >> 5] |= 1 << (c & 31)
+            thr[i] = str(len(bounds) - 1)
+            dec[i] = str(1 | (int(m.missing_type[f]) << MISSING_SHIFT))
+            words += w
+            bounds.append(len(words))
+        lines[2] = f"num_cat={len(bounds) - 1}"
+        lines[5], lines[6] = "threshold=" + " ".join(thr), "decision_type=" + " ".join(dec)
+        lines[15:15] = ["cat_boundaries=" + " ".join(str(v) for v in bounds), "cat_threshold=" + " ".join(str(v) for v in words)]
+        blk = "\n".join(lines)
+        out.append(blk)
+        new_sizes.append(len(blk))
+    assert pos == len(text)
+    return "".join(out), new_sizes
 
 
 def _importances(m: FoldModel, n_trees: int, names: list[str]) -> str:

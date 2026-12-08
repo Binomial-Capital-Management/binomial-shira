@@ -53,7 +53,8 @@ SUPPORTED = {"objective", "boost_from_average", "num_leaves", "max_depth", "lear
              "scale_pos_weight",
              "learning_rates",
              "is_unbalance",
-             "_shira_init_score", "_shira_continued", "_shira_iter0", "_shira_col_extra"}
+             "_shira_init_score", "_shira_continued", "_shira_iter0", "_shira_col_extra",
+             "_shira_rf_cut", "_shira_extra_stock", "_shira_extra_rows", "linear_tree", "linear_lambda"}
 VERIFIED: set = {"base", "missing", "weights", "bagging", "feature_fraction", "max_depth", "lambda_l1",
                  "boost_from_average", "path_smooth", "multiclass", "obj_l1", "obj_huber", "obj_quantile",
                  "obj_poisson", "obj_gamma", "obj_tweedie", "obj_cross_entropy", "goss", "dart", "categorical",
@@ -91,7 +92,11 @@ class ShiraLgbOpts(ctypes.Structure):
                 ("out_leaf0", _P), ("out_drop_n", _P), ("out_drop_idx", _P), ("drop_cap", _I32),
                 ("is_unbalance", _I32),
                 ("init_score", _P), ("continued", _I32),
-                ("iter0", _I32), ("col_extra", _P)]
+                ("iter0", _I32), ("col_extra", _P),
+                ("rf", _I32),
+                ("extra_rows", ctypes.c_int64),
+                ("linear_raw", _P), ("linear_lambda", ctypes.c_double), ("out_lin_const", _P),
+                ("out_lin_nfeat", _P), ("out_lin_feat", _P), ("out_lin_coef", _P)]
 
 
 def _lib() -> ctypes.CDLL:
@@ -106,6 +111,9 @@ def _lib() -> ctypes.CDLL:
         lib.shira_train_lgb_opts.argtypes = [_P, _I64, _I32, _I32, _P, _P, _P, _I32, _P, _P, _P, _P, _P,
                                              _I32, _I32, _P, _P, _P, _P, _P, ctypes.POINTER(ShiraLgbOpts)]
         lib.shira_lgb_tree_text.restype = ctypes.c_int
+        lib.shira_lgb_linear_lines.restype = ctypes.c_int
+        lib.shira_lgb_linear_lines.argtypes = [_I32, _I32, _P, _P, _P, _P, _P, ctypes.c_char_p, _I64, _P,
+                                               ctypes.POINTER(ctypes.c_int64)]
         lib.shira_lgb_tree_text.argtypes = [_I32, _I32, _I32, _I32, _P, _P, _P, _P, _P, _P, _P, _I32, _P, _P, _P, _P, _I64,
                                             _P, ctypes.POINTER(ctypes.c_int64)]
         lib.shira_lgb_atof.restype = ctypes.c_int
@@ -124,6 +132,31 @@ def _lib() -> ctypes.CDLL:
                                                 _P, _P]
         _LIB = lib
     return _LIB
+
+
+def linear_lines(nleaves: np.ndarray, const: np.ndarray, fptr: np.ndarray, feats: np.ndarray,
+                 coeff: np.ndarray) -> list[str]:
+    nl = np.ascontiguousarray(nleaves, dtype=np.int32)
+    T, cap_l = nl.size, int(const.shape[1])
+    cs = np.ascontiguousarray(const[:T], dtype=np.float64)
+    fp = np.ascontiguousarray(fptr[:T], dtype=np.int32)
+    ft = np.ascontiguousarray(feats if np.size(feats) else [0], dtype=np.int32)
+    cf = np.ascontiguousarray(coeff if np.size(coeff) else [0.0], dtype=np.float64)
+    assert fp.shape == (T, cap_l + 1) and cs.shape == (T, cap_l)
+    sizes, used = np.zeros(T, dtype=np.int64), ctypes.c_int64(0)
+    cap = int(nl.sum()) * 64 + int(fp[:, -1].max(initial=0)) * 26 + 80 * T
+    for _ in range(2):
+        buf = ctypes.create_string_buffer(cap)
+        rc = _lib().shira_lgb_linear_lines(T, cap_l, _ptr(nl), _ptr(cs), _ptr(fp), _ptr(ft), _ptr(cf), buf, cap,
+                                           _ptr(sizes), ctypes.byref(used))
+        if rc != 0:
+            raise RuntimeError(f"shira_lgb_linear_lines failed ({rc})")
+        if used.value <= cap:
+            break
+        cap = int(used.value)
+    raw = buf.raw[:used.value].decode("ascii")
+    ends = np.cumsum(sizes)
+    return [raw[int(e - z):int(e)] for e, z in zip(ends, sizes)]
 
 
 def tree_text(nleaves: np.ndarray, nodes: np.ndarray, default_left: np.ndarray, leaf: np.ndarray, gain: np.ndarray,
@@ -251,8 +284,9 @@ def check_params(params: dict) -> dict:
     assert "seed" not in params, "seed changes every sub-seed; not supported"
     assert _pval(params, "feature_pre_filter", True) is False, "set feature_pre_filter False"
     assert str(_pval(params, "data_sample_strategy", "bagging")) in ("bagging", "goss")
-    assert str(_pval(params, "boosting", "gbdt")) in ("gbdt", "dart"), "boosting gbdt or dart only"
+    assert str(_pval(params, "boosting", "gbdt")) in ("gbdt", "dart", "rf"), "boosting gbdt, dart or rf only"
     d = {"objective": OBJECTIVES[obj], "min_data": int(_pval(params, "min_data_in_leaf", 20)),
+         "rf": (2 if params.get("_shira_rf_cut") else 1) if str(_pval(params, "boosting", "gbdt")) == "rf" else 0,
          "max_depth": int(_pval(params, "max_depth", -1)), "boost_from_average": _bool(_pval(params, "boost_from_average", True)),
          "goss": 1 if str(_pval(params, "data_sample_strategy", "bagging")) == "goss" else 0,
          "dart": 1 if str(_pval(params, "boosting", "gbdt")) == "dart" else 0,
@@ -267,6 +301,11 @@ def check_params(params: dict) -> dict:
     for key, default in (("max_cat_threshold", 32), ("max_cat_to_onehot", 4), ("min_data_per_group", 100)):
         d[key] = int(_pval(params, key, default))
     d["extra_trees"] = 1 if _bool(_pval(params, "extra_trees", False)) else 0
+    if d["extra_trees"] and params.get("_shira_extra_stock") in (2, 3):
+        d["extra_trees"] = int(params["_shira_extra_stock"])
+    d["extra_rows"] = int(params.get("_shira_extra_rows", 0) or 0)
+    d["linear"] = 1 if _bool(_pval(params, "linear_tree", False)) else 0
+    d["linear_lambda"] = lgb_atof(str(_pval(params, "linear_lambda", 0.0)))
     d["is_unbalance"] = 1 if _bool(_pval(params, "is_unbalance", False)) else 0
     if params.get("learning_rates") is not None:
         lr = np.ascontiguousarray([lgb_atof(str(v)) for v in params["learning_rates"]], dtype=np.float64)
@@ -476,6 +515,7 @@ def _opts(cfg: dict, prep: dict, w32, init, ntrees) -> ShiraLgbOpts:
     o.lgb_threads = cfg["num_threads"] if cfg["num_threads"] > 0 or not cfg["goss"] else cfg["omp_threads"]
     o.omp_reduce = cfg.get("omp_reduce", 0)
     o.extra_trees, o.extra_seed = int(cfg.get("extra_trees", 0)), int(cfg.get("extra_seed", 6))
+    o.extra_rows = int(cfg.get("extra_rows", 0))
     if cfg.get("monotone"):
         assert len(cfg["monotone"]) == prep["codes"].shape[1], "monotone_constraints: one sign per feature"
         assert not cfg["path_smooth"] and prep.get("iscat") is None, "monotone with smoothing / categorical"
@@ -485,6 +525,7 @@ def _opts(cfg: dict, prep: dict, w32, init, ntrees) -> ShiraLgbOpts:
     if o.omp_reduce:
         o.lgb_threads = cfg["omp_threads"]
     o.dart, o.max_drop, o.drop_seed = cfg["dart"], cfg["max_drop"], cfg["drop_seed"]
+    o.rf = int(cfg.get("rf", 0))
     o.xgboost_dart_mode, o.uniform_drop = cfg["xgboost_dart_mode"], cfg["uniform_drop"]
     o.drop_rate, o.skip_drop = cfg["drop_rate"], cfg["skip_drop"]
     o.categorical = _ptr(prep.get("iscat"))
@@ -577,6 +618,16 @@ def train(prep: dict, y: np.ndarray, rounds: int, threads: int = 6, trees_out: b
     opts.out_cat = _ptr(cat)
     stats = np.zeros((k_n, n_t, 5 * n_l - 2), dtype=np.float64) if trees_out else None
     opts.out_stats = _ptr(stats)
+    lin = None
+    if cfg.get("linear"):
+        raw = np.ascontiguousarray(prep["lraw"], dtype=np.float32)
+        assert raw.shape == (n, nf) and trees_out, "linear_tree: raw values n x F and the trees"
+        lin = {"lconst": np.zeros((k_n, n_t, n_l)), "lnf": np.zeros((k_n, n_t, n_l), dtype=np.int32),
+               "lfeat": np.zeros((k_n, n_t, n_l, nf), dtype=np.int32), "lcoef": np.zeros((k_n, n_t, n_l, nf))}
+        prep["_lraw"] = raw
+        opts.linear_raw, opts.linear_lambda = _ptr(raw), float(cfg["linear_lambda"])
+        opts.out_lin_const, opts.out_lin_nfeat = _ptr(lin["lconst"]), _ptr(lin["lnf"])
+        opts.out_lin_feat, opts.out_lin_coef = _ptr(lin["lfeat"]), _ptr(lin["lcoef"])
     leaf0 = drop_n = drop_idx = None
     if prep.get("dart_trace") and cfg["dart"]:
         cap = int(cfg["max_drop"]) if int(cfg["max_drop"]) > 0 else rounds
@@ -607,7 +658,7 @@ def train(prep: dict, y: np.ndarray, rounds: int, threads: int = 6, trees_out: b
     return {"preds": preds, "seconds": secs, "status": rc, "nodes": None if nodes5 is None else nodes5[..., :4],
             "default_left": None if nodes5 is None else nodes5[..., 4], "leaf": leaf, "gain": gain,
             "nleaves": nleaves, "init": init, "ntrees": ntrees, "cat": cat, "stats": stats,
-            "leaf0": leaf0, "drop_n": drop_n, "drop_idx": drop_idx}
+            "leaf0": leaf0, "drop_n": drop_n, "drop_idx": drop_idx, "linear": lin}
 
 
 def cat_bins(res: dict, k: int, t: int, v: int) -> list[int]:

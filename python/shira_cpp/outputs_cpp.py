@@ -3,6 +3,7 @@ from __future__ import annotations
 import ctypes
 import json
 import os
+import platform
 import sys
 import tempfile
 from dataclasses import dataclass, field
@@ -17,7 +18,7 @@ LIB_PATH = (Path(os.environ["SHIRA_LIB"]) if os.environ.get("SHIRA_LIB")
 _P, _I32, _I64 = ctypes.c_void_p, ctypes.c_int32, ctypes.c_int64
 _LIB: ctypes.CDLL | None = None
 MAX_THREADS = 64
-LGB_LINEAR_FUSED = 1
+LGB_LINEAR_FUSED = 0 if platform.machine().lower() in ("x86_64", "amd64") else 1
 IMPORTANCE = {"weight": 0, "gain": 1, "cover": 2, "total_gain": 3, "total_cover": 4,
               "split": 5, "lgb_gain": 6, "sk_tree": 7, "sk_forest": 8}
 
@@ -88,6 +89,18 @@ def _lib() -> ctypes.CDLL:
 
 def _ptr(a: np.ndarray | None):
     return None if a is None else a.ctypes.data
+
+
+def _sym_rows_fn():
+    lib = _lib()
+    if not hasattr(lib, "shira_sym_shap_rows"):
+        return None
+    fn = lib.shira_sym_shap_rows
+    if not getattr(lib, "_sym_rows_typed", False):
+        fn.argtypes = [_P, _I64, _I32, _P, _P, _I32, ctypes.c_double, _I32, _P]
+        fn.restype = ctypes.c_int
+        lib._sym_rows_typed = True
+    return fn
 
 
 def _check(rc: int, what: str) -> None:
@@ -268,6 +281,8 @@ class Forest:
         if key in self.sym:
             return self.sym[key]
         sy, w = self.sym, self.nf + 1
+        if not interactions and self._sym_tables_c(threads):
+            return self.sym[key]
         tabs = []
         for t in range(self.n_trees):
             d = int(sy["depth"][t])
@@ -301,10 +316,59 @@ class Forest:
         self.sym[key] = tabs
         return tabs
 
+    def _sym_tables_c(self, threads: int) -> bool:
+        lib = _lib()
+        if not hasattr(lib, "shira_sym_shap_tables") or self.cover is None or self.leaf_id is None:
+            return False
+        fn = lib.shira_sym_shap_tables
+        if not getattr(lib, "_sym_tables_typed", False):
+            fn.argtypes = [_P, _I32, _P, _P, _P, _P, _P, _P, _I32, _I32, _P, _P]
+            fn.restype = ctypes.c_int
+            lib._sym_tables_typed = True
+        sy, w = self.sym, self.nf + 1
+        tree_of = np.repeat(np.arange(self.n_trees), np.diff(self.tree_off))
+        is_leaf = self.nodes[:, 0] < 0
+        weight = np.zeros(sy["leaf"].size)
+        weight[sy["loff"][tree_of[is_leaf]] + self.leaf_id[is_leaf]] = self.cover[is_leaf]
+        sizes = (np.int64(1) << sy["depth"].astype(np.int64)) * w
+        toff = np.concatenate([[0], np.cumsum(sizes)[:-1]]).astype(np.int64)
+        tab = np.empty(int(sizes.sum()))
+        rc = fn(_ptr(sy["depth"]), sy["depth"].size, _ptr(sy["soff"]), _ptr(sy["feat"]), _ptr(sy["border"]),
+                _ptr(sy["loff"]), _ptr(sy["leaf"]), _ptr(weight), self.nf, threads, _ptr(toff), _ptr(tab))
+        if rc != 0:
+            return False
+        sy["tab"] = [tab[o:o + n].reshape(-1, w) for o, n in zip(toff.tolist(), sizes.tolist())]
+        sy["tabcat"] = (tab, toff)
+        return True
+
     def _sym_shap(self, x: np.ndarray, threads: int, interactions: bool) -> np.ndarray:
         tabs = self._sym_tables(interactions, threads)
-        lf = self.leaf(x, threads)
         w = self.nf + 1
+        lib = _lib()
+        if not interactions and x.dtype == np.float32 and hasattr(lib, "shira_sym_shap_rows_f32"):
+            sy = self.sym
+            cat = sy.get("tabcat")
+            if cat is None:
+                cat = (np.ascontiguousarray(np.concatenate([tb.ravel() for tb in tabs])),
+                       np.concatenate([[0], np.cumsum([tb.size for tb in tabs])[:-1]]).astype(np.int64))
+                sy["tabcat"] = cat
+            part = {"depth": sy["depth"], "soff": sy["soff"], "feat": sy["feat"], "border": sy["border"],
+                    "loff": sy["loff"], "tabcat": cat, "bias": float(self.base[0]), "nf": self.nf}
+            out = sym_shap(part, x, threads)
+            if out is not None:
+                return out
+        lf = self.leaf(x, threads)
+        fn = _sym_rows_fn() if not interactions else None
+        if fn is not None:
+            cat = self.sym.get("tabcat")
+            if cat is None:
+                cat = (np.ascontiguousarray(np.concatenate([t.ravel() for t in tabs])),
+                       np.concatenate([[0], np.cumsum([t.size for t in tabs])[:-1]]).astype(np.int64))
+                self.sym["tabcat"] = cat
+            out = np.empty((x.shape[0], w))
+            _check(fn(_ptr(np.ascontiguousarray(lf, dtype=np.int32)), x.shape[0], len(tabs), _ptr(cat[0]), _ptr(cat[1]),
+                      w, float(self.base[0]), threads, _ptr(out)), "shira_sym_shap_rows")
+            return out
         out = np.zeros((x.shape[0], w, w) if interactions else (x.shape[0], w))
         for t, tab in enumerate(tabs):
             out += tab[lf[:, t]]
@@ -928,9 +992,10 @@ def from_catboost(model, nf: int, root_first: bool = False) -> Forest:
     nan_left = frozenset(range(nf)) - nan_right
     all_splits, all_leaves, all_w = [], [], []
     for t in js["oblivious_trees"]:
-        if any("float_feature_index" not in s for s in t["splits"]):
+        tsp = t.get("splits") or []
+        if any("float_feature_index" not in s for s in tsp):
             raise NotImplementedError("CatBoost one-hot / CTR splits (categorical features) are not supported")
-        all_splits.append([(int(s["float_feature_index"]), float(np.float32(s["border"]))) for s in t["splits"]])
+        all_splits.append([(int(s["float_feature_index"]), float(np.float32(s["border"]))) for s in tsp])
         all_w.append(np.asarray(t.get("leaf_weights", np.ones(len(t["leaf_values"]))), np.float64))
         all_leaves.append(np.asarray(t["leaf_values"], np.float64))
     trees = sym_trees(all_splits, all_leaves, all_w, root_first, nan_left, nf)
@@ -940,6 +1005,107 @@ def from_catboost(model, nf: int, root_first: bool = False) -> Forest:
     if any(f in nan_right for sp in all_splits for f, _ in sp):
         fr.sym = None
     return fr
+
+
+def catboost_api_parts(model, nf: int) -> tuple | None:
+    from catboost import core as _cbcore
+    try:
+        if str(_cbcore.CatBoost.get_all_params(model).get("nan_mode", "Min")) not in ("Min", "Forbidden"):
+            return None
+        scale, bias = model.get_scale_and_bias()
+        if float(scale) != 1.0 or np.asarray(bias).size != 1:
+            return None
+        borders = model.get_borders()
+        by_feat: dict = {}
+        for f, b in (borders.items() if isinstance(borders, dict) else enumerate(borders)):
+            d: dict = {}
+            for v in b:
+                k = "%g" % v
+                d[k] = None if k in d else float(np.float32(v))
+            by_feat[int(f)] = d
+        all_splits = []
+        for i in range(int(model.tree_count_)):
+            sp = []
+            for txt in model._get_tree_splits(i, None):
+                f, _, b = txt.partition(", bin=")
+                v = by_feat.get(int(f), {}).get(b)
+                if v is None:
+                    return None
+                sp.append((int(f), v))
+            all_splits.append(sp)
+        counts = np.asarray(model.get_tree_leaf_counts(), np.int64)
+        lv = np.asarray(model.get_leaf_values(), np.float64)
+        lw = (np.asarray(model.get_leaf_weights(), np.float64) if model._object._has_leaf_weights_in_model()
+              else np.ones(lv.size))
+    except (AttributeError, ValueError, KeyError, TypeError, IndexError):
+        return None
+    if counts.sum() != lv.size or lw.size != lv.size or len(all_splits) != counts.size or \
+            any((1 << len(sp)) != int(c) for sp, c in zip(all_splits, counts)):
+        return None
+    cut = np.cumsum(counts)[:-1]
+    return all_splits, np.split(lv, cut), np.split(lw, cut), float(np.asarray(bias).ravel()[0])
+
+
+def from_catboost_api(model, nf: int) -> Forest | None:
+    parts = catboost_api_parts(model, nf)
+    if parts is None:
+        return None
+    all_splits, all_leaves, all_w, bias = parts
+    trees = sym_trees(all_splits, all_leaves, all_w, False, frozenset(range(nf)), nf)
+    return _cat_forest(trees, nf, all_splits, all_leaves, bias)
+
+
+def sym_from_parts(parts: tuple, nf: int) -> dict:
+    all_splits, all_leaves, all_w, bias = parts
+    depth = np.array([len(sp) for sp in all_splits], np.int32)
+    return {"depth": depth, "soff": np.concatenate([[0], np.cumsum(depth)]).astype(np.int32),
+            "feat": np.array([f for sp in all_splits for f, _ in sp], np.int32),
+            "border": np.array([b for sp in all_splits for _, b in sp], np.float32),
+            "loff": np.concatenate([[0], np.cumsum([len(lv) for lv in all_leaves])]).astype(np.int32),
+            "leaf": np.ascontiguousarray(np.concatenate([np.asarray(lv, np.float64) for lv in all_leaves])),
+            "weight": np.ascontiguousarray(np.concatenate([np.asarray(w, np.float64) for w in all_w])),
+            "bias": float(bias), "nf": int(nf)}
+
+
+def sym_shap(sy: dict, x: np.ndarray, threads: int) -> np.ndarray | None:
+    lib = _lib()
+    fn = _sym_rows_fn()
+    if fn is None or not hasattr(lib, "shira_sym_shap_tables"):
+        return None
+    T, nf = int(sy["depth"].size), int(sy["nf"])
+    w = nf + 1
+    if "tabcat" not in sy:
+        tf = lib.shira_sym_shap_tables
+        if not getattr(lib, "_sym_tables_typed", False):
+            tf.argtypes = [_P, _I32, _P, _P, _P, _P, _P, _P, _I32, _I32, _P, _P]
+            tf.restype = ctypes.c_int
+            lib._sym_tables_typed = True
+        sizes = (np.int64(1) << sy["depth"].astype(np.int64)) * w
+        toff = np.concatenate([[0], np.cumsum(sizes)[:-1]]).astype(np.int64)
+        tab = np.empty(int(sizes.sum()))
+        if tf(_ptr(sy["depth"]), T, _ptr(sy["soff"]), _ptr(sy["feat"]), _ptr(sy["border"]), _ptr(sy["loff"]),
+              _ptr(sy["leaf"]), _ptr(sy["weight"]), nf, threads, _ptr(toff), _ptr(tab)) != 0:
+            return None
+        sy["tabcat"] = (tab, toff)
+    x = np.ascontiguousarray(x, dtype=np.float32)
+    assert x.ndim == 2 and x.shape[1] == nf
+    tab, toff = sy["tabcat"]
+    if hasattr(lib, "shira_sym_shap_rows_f32"):
+        fb = lib.shira_sym_shap_rows_f32
+        if not getattr(lib, "_sym_rows_f32_typed", False):
+            fb.argtypes = [_P, _I32, _P, _P, _P, _P, _P, _I64, _I32, _P, _P, _I32, ctypes.c_double, _I32, _P]
+            fb.restype = ctypes.c_int
+            lib._sym_rows_f32_typed = True
+        out = np.empty((x.shape[0], w))
+        _check(fb(_ptr(sy["depth"]), T, _ptr(sy["soff"]), _ptr(sy["feat"]), _ptr(sy["border"]), _ptr(sy["loff"]), _ptr(x),
+                  x.shape[0], nf, _ptr(tab), _ptr(toff), w, sy["bias"], threads, _ptr(out)), "shira_sym_shap_rows_f32")
+        return out
+    lf = np.empty((x.shape[0], T), dtype=np.int32)
+    _check(_lib().shira_sym_leaf_f32(_ptr(sy["depth"]), T, _ptr(sy["soff"]), _ptr(sy["feat"]), _ptr(sy["border"]),
+                                     _ptr(sy["loff"]), _ptr(x), x.shape[0], nf, threads, _ptr(lf)), "shira_sym_leaf_f32")
+    out = np.empty((x.shape[0], w))
+    _check(fn(_ptr(lf), x.shape[0], T, _ptr(tab), _ptr(toff), w, sy["bias"], threads, _ptr(out)), "shira_sym_shap_rows")
+    return out
 
 
 def raw_trees(fr: Forest) -> list[RawTree]:

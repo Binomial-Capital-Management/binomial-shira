@@ -208,14 +208,62 @@ def tie_path_mode() -> int:
 
 
 _MODE = threading.local()
-EXACT_BY_DEFAULT = frozenset({"DecisionTreeRegressor"})
+EXACT_BY_DEFAULT = frozenset({"DecisionTreeRegressor", "AdaBoostRegressor",
+                              "AdaBoostClassifier"})
+
+
+_COPIES = threading.local()
+COPIES_BIT = 8
+
+
+class copies_mode:
+
+    def __init__(self, on: bool) -> None:
+        self.on = bool(on)
+
+    def __enter__(self) -> None:
+        self.prev = getattr(_COPIES, "on", False)
+        _COPIES.on = self.on
+
+    def __exit__(self, *exc: Any) -> None:
+        _COPIES.on = self.prev
+
+
+_ROUND = threading.local()
+
+
+class round_lists:
+
+    def __init__(self, base: Any, idx: np.ndarray, xc: np.ndarray) -> None:
+        assert isinstance(xc, np.ndarray) and xc.dtype == np.float32 and xc.flags.c_contiguous and xc.ndim == 2
+        assert idx.shape == (xc.shape[0],)
+        self.base, self.idx, self.xc = base, np.ascontiguousarray(idx, dtype=np.int64), xc
+
+    def __enter__(self) -> None:
+        self.prev = getattr(_ROUND, "ctx", None)
+        _ROUND.ctx = self
+
+    def __exit__(self, *exc: Any) -> None:
+        _ROUND.ctx = self.prev
+
+
+def _round_handle(X: Any) -> Any:
+    import ctypes
+
+    rc = getattr(_ROUND, "ctx", None)
+    if rc is None or X is not rc.xc or rc.base is None or not rc.base.value:
+        return None
+    h = ctypes.c_void_p()
+    rc_ = _lib_pre().shira_skx_pre_from_idx(ctypes.byref(h), rc.base, rc.idx.ctypes.data, rc.xc.shape[0],
+                                            rc.xc.ctypes.data, getattr(_PRE, "n", 1))
+    return h if rc_ == 0 and h.value else None
 
 
 class default_mode:
 
-    def __init__(self, estimator: str) -> None:
-        assert isinstance(estimator, str) and estimator
-        self.mode = "exact" if estimator in EXACT_BY_DEFAULT else "ties"
+    def __init__(self, estimator: str, mode: str | None = None) -> None:
+        assert isinstance(estimator, str) and estimator and mode in (None, "exact", "ties")
+        self.mode = mode if mode is not None else ("exact" if estimator in EXACT_BY_DEFAULT else "ties")
 
     def __enter__(self) -> None:
         self.prev = getattr(_MODE, "default", "ties")
@@ -322,15 +370,20 @@ class _Builder:
                 _fill(tree, _gb_build(X, y, w, seed, CRIT[cname], a + (sp.max_features,), self.best_first, pm))
             else:
                 pre = _pre_acquire(X) if sp.kind == "best" else None
+                rh = _round_handle(X) if pre is None and sp.kind == "best" else None
+                if getattr(_COPIES, "on", False) and sp.kind == "best" and pre is None:
+                    pm |= COPIES_BIT
                 try:
                     out = sx.build_ex(X if pre is None else pre.xc, y, ncls, w[None, :], [seed], CRIT[cname],
                                       0 if sp.kind == "best" else 1,
                                       md, mss, msl, sp.max_features, mln, [mwl], mid, 0.0, miss,
                                       sp.monotonic_cst, threads=getattr(_PRE, "n", 1),
-                                      path_mode=pm, pre=None if pre is None else pre.handle)
+                                      path_mode=pm, pre=pre.handle if pre is not None else rh)
                 finally:
                     if pre is not None:
                         _pre_release(pre)
+                    if rh is not None:
+                        _lib_pre().shira_skx_pre_free(rh)
                 _fill(tree, out[0])
         except (RuntimeError, AssertionError, ValueError) as exc:
             sp.random_state.set_state(state)

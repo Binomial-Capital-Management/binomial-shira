@@ -2,8 +2,10 @@ from __future__ import annotations
 
 import copy
 import logging
+import ctypes
 import os
 import platform
+import re
 import sys
 from collections import OrderedDict, defaultdict
 from collections.abc import Callable
@@ -21,6 +23,7 @@ from lightgbm import sklearn as _sk
 from . import _lgb_first_read as _first_read
 from . import _machine
 from . import _lgb_fit as _fit
+from . import _lgb_planes as _planes
 from . import export_lgb as export
 
 LOG = logging.getLogger("shira.lightgbm")
@@ -74,13 +77,13 @@ _NO_EFFECT = ("deterministic", "histogram_pool_size", "is_enable_sparse", "objec
               "cat_l2", "cat_smooth", "max_cat_to_onehot")
 SUPPORTED: dict[str, Callable[[str], bool]] = {
     "objective": _is(*OBJECTIVES),
-    "boosting": lambda v: v in ("gbdt", "dart") or (v == "rf" and _first_read.mode()),
-    "monotone_constraints": lambda v: v == "" or _first_read.mode(),
+    "boosting": _is("gbdt", "dart", "rf"),
+    "monotone_constraints": _anything,
     "monotone_constraints_method": lambda v: v in ("", "basic"), "monotone_penalty": lambda v: float(v or 0) == 0.0,
-    "linear_tree": lambda v: v == "0" or _first_read.mode(), "linear_lambda": _anything,
+    "linear_tree": _anything, "linear_lambda": _anything,
     "data_sample_strategy": _is("bagging", "goss"),
     "max_bin": lambda v: 2 <= int(v) <= 65535,
-    "extra_trees": lambda v: v == "0" or _first_read.mode(), "extra_seed": _anything,
+    "extra_trees": _anything, "extra_seed": _anything,
     "force_col_wise": _anything, "force_row_wise": _anything,
     **{k: _anything for k in _ENGINE},
     **{k: _anything for k in _LAYER},
@@ -119,6 +122,27 @@ def _shape_free(eff: dict[str, Any], names: list[str]) -> tuple[Any, list[str]]:
     if _table_reason(rs.cfg) is not None:
         return None, []
     return rs, sorted({amap.get(k, k) for k in keys})
+
+
+MONO_EXACT_OBJECTIVES = ("regression", "binary", "huber", "poisson", "gamma", "tweedie", "cross_entropy",
+                         "multiclass")
+
+
+def _mono_exact_reason(cfg: dict[str, str], tr: Any) -> str | None:
+    checks = [
+        (cfg["objective"] not in MONO_EXACT_OBJECTIVES, f"monotone constraints with objective {cfg['objective']}"),
+        (bool(tr.cat), "monotone constraints with categorical features"),
+        (tr.g is not None, "monotone constraints with a query group"),
+        (cfg["boosting"] != "gbdt", "monotone constraints with boosting other than gbdt"),
+        (float(cfg["path_smooth"]) != 0.0, "monotone constraints with path_smooth"),
+        (float(cfg.get("max_delta_step", "0") or 0) > 0.0, "monotone constraints with max_delta_step"),
+        (cfg.get("linear_tree", "0") == "1", "monotone constraints with linear_tree"),
+        (cfg.get("data_sample_strategy", "bagging") == "goss", "monotone constraints with goss"),
+    ]
+    for bad, why in checks:
+        if bad:
+            return why
+    return None
 
 
 def _table_reason(cfg: dict[str, str]) -> str | None:
@@ -441,22 +465,35 @@ def _plan(params: Any, train_set: Any, num_boost_round: int, kw: dict[str, Any])
                           "(LightGBM's general route does not take them yet)")
     q = _fit.engine_params(rs, {k: v for k, v in eff_r.items() if _fit.alias_to_main().get(k, k) not in SHAPE_ONLY})
     mono = _first_read.mono_signs(rs.cfg, tr.x.shape[1])
+    mono_exact, why_ex = False, None
     if mono is not None:
-        why = _first_read.mono_reason(rs.cfg, tr)
-        if why:
-            raise Unsupported(why)
+        why_ex = _mono_exact_reason(rs.cfg, tr)
+        why_fr = _first_read.mono_reason(rs.cfg, tr) if _first_read.mode() else "SHIRA_LGB_MODE=ordinary"
+        if why_fr and why_ex:
+            raise Unsupported(why_ex)
+        mono_exact = bool(why_fr)
         q["monotone_constraints"] = [int(v) for v in mono]
     linear = rs.cfg.get("linear_tree", "0") == "1"
-    if linear:
-        why = _first_read.linear_reason(rs.cfg, tr, kw, mono)
+    lin_why = _linear_engine_reason(rs.cfg, tr, kw, p, mono) if linear else None
+    if linear and lin_why is not None:
+        why = _first_read.linear_reason(rs.cfg, tr, kw, mono) if _first_read.mode() else lin_why
         if why:
             raise Unsupported(why)
+    if linear and lin_why is None:
+        q["linear_tree"], q["linear_lambda"] = True, float(rs.cfg.get("linear_lambda", "0"))
     rf = rs.cfg["boosting"] == "rf"
-    if rf:
-        why = _first_read.rf_reason(rs.cfg, tr, kw)
+    rf_why = _rf_engine_reason(rs.cfg, tr, kw, p, mono, linear) if rf else None
+    if rf and rf_why is not None:
+        why = _first_read.rf_reason(rs.cfg, tr, kw) if _first_read.mode() else rf_why
         if why:
             raise Unsupported(why)
         q["boosting"], q["learning_rate"] = "gbdt", _first_read.RF_ETA
+    if rf and rf_why is None and _first_read.mode():
+        q["_shira_rf_cut"] = 1
+    if rs.cfg.get("extra_trees", "0") == "1":
+        if tr.cat and not _first_read.mode():
+            raise Unsupported("extra_trees with categorical features (stock's categorical draws are not reproduced)")
+        q["_shira_extra_stock"] = 2 if rs.cfg.get("enable_bundle", "1") == "1" else 3
     if tr.cat:
         q["categorical_feature"] = list(tr.cat)
         for k in ("cat_l2", "cat_smooth"):
@@ -486,11 +523,84 @@ def _plan(params: Any, train_set: Any, num_boost_round: int, kw: dict[str, Any])
                            r0=0 if old is None else old.current_iteration(),
                            train_name=train_name,
                            has_train=has_train, callbacks=cbs, rounds=int(p["num_iterations"]),
-                           has_valid_arg=kw.get("valid_sets") is not None, rf=rf, mono=mono, linear=linear,
+                           has_valid_arg=kw.get("valid_sets") is not None, rf=rf, mono=mono, mono_exact=mono_exact, mono_exact_why=why_ex,
+                           linear=linear,
+                           rf_engine=rf and rf_why is None,
+                           linear_engine=linear and lin_why is None,
+                           linear_fr_ok=(linear and lin_why is None and _first_read.mode()
+                                         and rs.cfg["data_sample_strategy"] != "goss"
+                                         and _first_read.linear_reason(rs.cfg, tr, kw, mono) is None),
                            shape_route=shape, custom_obj=fobj, builtin_obj=builtin)
 
 
+def _linear_engine_reason(cfg: dict, tr: SimpleNamespace, kw: dict, p: dict, mono: Any) -> str | None:
+    checks = (
+        (int(cfg["num_class"]) != 1, "linear_tree with more than one class (not checked on SHIRA)"),
+        (cfg["boosting"] != "gbdt", f"linear_tree with boosting {cfg['boosting']} (not checked on SHIRA)"),
+        (tr.g is not None or cfg["objective"] == "lambdarank", "linear_tree with query groups"),
+        (bool(tr.cat), "linear_tree with categorical features (not checked on SHIRA)"),
+        (mono is not None or cfg.get("extra_trees", "0") == "1", "linear_tree with monotone constraints or extra_trees"),
+        (bool(kw.get("valid_sets")) or "early_stopping_round" in p,
+         "linear_tree with evaluation sets or early stopping (not checked on SHIRA)"),
+    )
+    assert isinstance(cfg, dict) and len(checks) == 6
+    for bad, why in checks:
+        if bad:
+            return why
+    return None
+
+
+def _linear_sampled(plan: SimpleNamespace) -> bool:
+    if not getattr(plan, "linear_fr_ok", False):
+        return False
+    env = os.environ.get("SHIRA_LGB_LINEAR_FIRST_READ_MIN_ROWS", "").strip()
+    nf = int(plan.tr.x.shape[1])
+    lim = int(env) if env.isdigit() else _machine.value("lgb_linear_first_read_min_rows", nf)
+    assert lim >= 0 and nf >= 1
+    return int(plan.tr.x.shape[0]) >= lim
+
+
+def _rf_sampled(plan: SimpleNamespace) -> bool:
+    if not _first_read.mode():
+        return False
+    env = os.environ.get("SHIRA_LGB_RF_FIRST_READ_MIN_ROWS", "").strip()
+    nf = int(plan.tr.x.shape[1])
+    lim = int(env) if env.isdigit() else _machine.value("lgb_rf_first_read_min_rows", nf)
+    assert lim >= 0 and nf >= 1
+    return int(plan.tr.x.shape[0]) >= lim
+
+
+RF_OBJECTIVES = ("regression", "binary", "regression_l1", "quantile", "multiclass")
+
+
+def _rf_engine_reason(cfg: dict, tr: SimpleNamespace, kw: dict, p: dict, mono: Any, linear: bool) -> str | None:
+    bag = int(cfg["bagging_freq"]) > 0 and 0.0 < float(cfg["bagging_fraction"]) < 1.0
+    checks = (
+        (cfg["data_sample_strategy"] == "bagging" and not (bag or 0.0 < float(cfg["feature_fraction"]) < 1.0),
+         "boosting=rf without bagging or feature_fraction (stock raises)"),
+        (cfg["objective"] not in RF_OBJECTIVES, f"boosting=rf with objective {cfg['objective']} (not checked on SHIRA)"),
+        (cfg["data_sample_strategy"] == "goss", "boosting=rf with goss (its rescaled gradients persist across trees)"),
+        (bool(tr.cat), "boosting=rf with categorical features (not checked on SHIRA)"),
+        (tr.g is not None, "boosting=rf with a query group"),
+        (mono is not None or linear or cfg.get("extra_trees", "0") == "1",
+         "boosting=rf with monotone constraints, linear_tree or extra_trees (their own items)"),
+        (bool(kw.get("valid_sets")) or "early_stopping_round" in p,
+         "boosting=rf with evaluation sets or early stopping (rf's averaged eval scores are not replayed yet)"),
+    )
+    assert isinstance(cfg, dict) and len(checks) == 7
+    for bad, why in checks:
+        if bad:
+            return why
+    return None
+
+
 class Booster(_basic.Booster):
+
+    def __getstate__(self) -> dict:
+        this = super().__getstate__()
+        this.pop("_shira_engine", None)
+        this.pop("_shira_fast", None)
+        return this
 
     def __init__(self, params: Any = None, train_set: Any = None, model_file: Any = None,
                  model_str: Any = None, *, shira_model: Any = None) -> None:
@@ -498,7 +608,43 @@ class Booster(_basic.Booster):
         self.shira_model = shira_model
         self.backend = "shira" if shira_model is not None else "lightgbm"
 
+    def update(self, *args: Any, **kwargs: Any) -> Any:
+        self.__dict__.pop("_shira_engine", None)
+        self.__dict__.pop("_shira_fast", None)
+        return super().update(*args, **kwargs)
+
+    def rollback_one_iter(self) -> Any:
+        self.__dict__.pop("_shira_engine", None)
+        self.__dict__.pop("_shira_fast", None)
+        return super().rollback_one_iter()
+
+    def model_from_string(self, *args: Any, **kwargs: Any) -> Any:
+        self.__dict__.pop("_shira_engine", None)
+        self.__dict__.pop("_shira_fast", None)
+        return super().model_from_string(*args, **kwargs)
+
+    def shuffle_models(self, *args: Any, **kwargs: Any) -> Any:
+        self.__dict__.pop("_shira_engine", None)
+        self.__dict__.pop("_shira_fast", None)
+        return super().shuffle_models(*args, **kwargs)
+
+    def set_leaf_output(self, *args: Any, **kwargs: Any) -> Any:
+        self.__dict__.pop("_shira_engine", None)
+        self.__dict__.pop("_shira_fast", None)
+        return super().set_leaf_output(*args, **kwargs)
+
     def predict(self, data: Any, *args: Any, **kwargs: Any) -> Any:
+        fp = self.__dict__.get("_shira_fast")
+        if (fp is not None and not args and not kwargs and type(data) is np.ndarray and data.dtype == np.float64
+                and data.ndim == 2 and data.shape[1] == fp[1] and data.flags.c_contiguous
+                and self.best_iteration == fp[2]):
+            return fp[0](data)
+        out = _engine_predict(self, data, args, kwargs)
+        if out is not None:
+            return out
+        out = _engine_contrib(self, data, args, kwargs)
+        if out is not None:
+            return out
         if getattr(self, "shira_model", None) is not None and _pred_contrib(args, kwargs) and \
                 getattr(self.shira_model, "stats", None) is None:
             raise NotImplementedError("this SHIRA-trained model carries no node counts; SHAP values need them")
@@ -507,6 +653,210 @@ class Booster(_basic.Booster):
             if nt > 0:
                 kwargs = dict(kwargs, num_threads=nt)
         return super().predict(data, *args, **kwargs)
+
+
+_LGB_KIND = {"regression": 0, "regression_l1": 0, "huber": 0, "fair": 0, "quantile": 0, "mape": 0, "lambdarank": 0,
+             "rank_xendcg": 0, "binary": 1, "cross_entropy": 1, "poisson": 2, "gamma": 2, "tweedie": 2, "multiclass": 3}
+_ENGINE_KW = frozenset(("raw_score", "num_iteration", "start_iteration", "pred_leaf", "pred_contrib", "data_has_header",
+                        "validate_features"))
+_PREDICT_CHANGERS = frozenset((
+    "pred_early_stop", "pred_early_stop_freq", "pred_early_stop_margin", "predict_raw_score", "is_predict_raw_score",
+    "predict_rawscore", "predict_leaf_index", "is_predict_leaf_index", "leaf_index", "predict_contrib",
+    "is_predict_contrib", "contrib", "predict_disable_shape_check", "num_iteration_predict", "start_iteration_predict",
+    "header", "has_header", "precise_float_parser"))
+
+
+def _engine_threads() -> int:
+    return max(1, len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else (os.cpu_count() or 1))
+
+
+def _engine_build(bst: Any, k: int) -> Any:
+    from types import SimpleNamespace
+
+    from shira_cpp import outputs_cpp
+    text = bst.model_to_string(num_iteration=k if k > 0 else -1)
+    head = text[:text.find("Tree=")] if "Tree=" in text else text
+    meta = dict(ln.split("=", 1) for ln in head.splitlines() if "=" in ln)
+    tokens = meta.get("objective", "").split()
+    if not tokens or tokens[0] not in _LGB_KIND or "sqrt" in tokens:
+        return f"objective {meta.get('objective')}"
+    kind, C = _LGB_KIND[tokens[0]], int(meta.get("num_class", "1"))
+    if (kind == 3) != (C > 1) or int(meta.get("num_tree_per_iteration", "1")) != C:
+        return f"objective {tokens[0]} with {C} classes"
+    s = 1.0
+    for tk in tokens[1:]:
+        if tk.startswith("sigmoid:"):
+            s = float(tk.split(":", 1)[1])
+    nf = int(meta["max_feature_idx"]) + 1
+    fr = outputs_cpp.from_lightgbm(SimpleNamespace(model_to_string=lambda: text), nf)
+    if C > 1:
+        fr.group = np.ascontiguousarray(np.arange(fr.n_trees, dtype=np.int32) % C)
+        fr.n_groups = C
+        fr.base = np.zeros(C)
+    avg = (fr.n_trees // C) if "average_output" in head.splitlines() else 0
+    return fr, kind, C, s, avg
+
+
+def _engine_predict(bst: Any, data: Any, args: tuple, kwargs: dict) -> Any:
+    changers = {k for k in kwargs if k in _PREDICT_CHANGERS and not (k == "pred_early_stop" and not kwargs[k])}
+    if args or changers or kwargs.get("pred_leaf") or kwargs.get("pred_contrib"):
+        return None
+    if kwargs.get("data_has_header") or int(kwargs.get("start_iteration", 0) or 0) != 0:
+        return None
+    if not isinstance(data, np.ndarray) or data.ndim != 2 or data.dtype not in (np.float32, np.float64):
+        return None
+    data = data.astype(np.float64, copy=False)
+    k = kwargs.get("num_iteration")
+    k = int(bst.best_iteration if k is None else k)
+    cache = bst.__dict__.setdefault("_shira_engine", {})
+    key = k if k > 0 else 0
+    if key not in cache:
+        got = _engine_build(bst, k)
+        if isinstance(got, str):
+            LOG.info("shira.lightgbm: predicts on stock LightGBM: %s", got)
+        cache[key] = got
+    got = cache[key]
+    if isinstance(got, str):
+        return None
+    fr, kind, C, s, avg = got
+    if data.shape[1] != fr.nf:
+        return None
+    lib = _engine_lib()
+    if not kwargs and fr.lgb_linear is None and fr.lgb_zero_nan is None and not fr.lgb_snap and fr.sym is None:
+        bst.__dict__["_shira_fast"] = (_fast_call(lib, fr, kind, C, s, avg), fr.nf, bst.best_iteration)
+    nt = 1 if data.shape[0] < SMALL_ROWS else _engine_threads()
+    if fr.lgb_linear is None and fr.lgb_zero_nan is None and not fr.lgb_snap and fr.sym is None:
+        x = data if data.flags.c_contiguous else np.ascontiguousarray(data)
+        raw = np.empty(x.shape[0]) if C == 1 else np.empty((x.shape[0], C))
+        if lib.shira_prepared_predict_f64(fr._handle(False, -1), x.ctypes.data, x.shape[0], nt, raw.ctypes.data) != 0:
+            raise RuntimeError("shira_prepared_predict_f64 failed")
+    else:
+        raw = np.ascontiguousarray(fr.predict(data, nt), dtype=np.float64)
+    if kwargs.get("raw_score"):
+        return raw
+    if avg:
+        raw = raw / float(avg)
+    if kind == 0:
+        return raw
+    out = np.empty_like(raw)
+    if lib.shira_lgb_convert(raw.ctypes.data, raw.shape[0], C, kind, s, out.ctypes.data) != 0:
+        raise RuntimeError("shira_lgb_convert failed")
+    return out
+
+
+def _engine_contrib(bst: Any, data: Any, args: tuple, kwargs: dict) -> Any:
+    if args or os.environ.get("SHIRA_LGB_MODE", "").strip().lower() == "ordinary" or kwargs.get("pred_contrib") is not True:
+        return None
+    if any(k in _PREDICT_CHANGERS and not (k == "pred_early_stop" and not kwargs[k]) for k in kwargs):
+        return None
+    if kwargs.get("raw_score") or kwargs.get("pred_leaf") or kwargs.get("data_has_header") \
+            or int(kwargs.get("start_iteration", 0) or 0) != 0:
+        return None
+    if not isinstance(data, np.ndarray) or data.ndim != 2 or data.dtype not in (np.float32, np.float64):
+        return None
+    sm = getattr(bst, "shira_model", None)
+    if sm is not None and getattr(sm, "stats", None) is None:
+        return None
+    k = kwargs.get("num_iteration")
+    k = int(bst.best_iteration if k is None else k)
+    cache = bst.__dict__.setdefault("_shira_engine", {})
+    key = k if k > 0 else 0
+    if key not in cache:
+        cache[key] = _engine_build(bst, k)
+    got = cache[key]
+    if isinstance(got, str):
+        return None
+    fr, kind, C, s, avg = got
+    if C != 1 or avg or data.shape[1] != fr.nf or fr.lgb_linear is not None or fr.lgb_zero_nan is not None \
+            or fr.lgb_cat is not None or fr.no_stats or fr.cover is None:
+        return None
+    ok = cache.get(("contrib_ok", key))
+    if ok is None:
+        ok = not re.search(r"^num_cat=[1-9]", bst.model_to_string(num_iteration=k if k > 0 else None), re.M)
+        cache[("contrib_ok", key)] = ok
+    if not ok:
+        return None
+    x = np.ascontiguousarray(data, dtype=np.float64)
+    return np.ascontiguousarray(fr.shap(x, 1 if x.shape[0] < SMALL_ROWS else _engine_threads(), mode=2))
+
+
+def _fast_call(lib: Any, fr: Any, kind: int, C: int, s: float, avg: int) -> Any:
+    h = fr._handle(False, -1)
+    pred, conv = lib.shira_prepared_predict_f64, lib.shira_lgb_convert
+
+    def call(x: np.ndarray, _keep: Any = fr) -> np.ndarray:
+        n = x.shape[0]
+        raw = np.empty(n) if C == 1 else np.empty((n, C))
+        if pred(h, x.ctypes.data, n, 1 if n < SMALL_ROWS else _engine_threads(), raw.ctypes.data) != 0:
+            raise RuntimeError("shira_prepared_predict_f64 failed")
+        if avg:
+            raw = raw / float(avg)
+        if kind == 0:
+            return raw
+        out = np.empty_like(raw)
+        if conv(raw.ctypes.data, n, C, kind, s, out.ctypes.data) != 0:
+            raise RuntimeError("shira_lgb_convert failed")
+        return out
+    return call
+
+
+SMALL_ROWS = 256
+_ENGINE_LIB: list = []
+
+
+def _engine_lib() -> Any:
+    if not _ENGINE_LIB:
+        from shira_cpp import outputs_cpp
+        lib = outputs_cpp._lib()
+        P = ctypes.c_void_p
+        lib.shira_lgb_convert.argtypes = [P, ctypes.c_int64, ctypes.c_int32, ctypes.c_int32, ctypes.c_double, P]
+        lib.shira_lgb_convert.restype = ctypes.c_int
+        lib.shira_prepared_predict_f64.argtypes = [P, P, ctypes.c_int64, ctypes.c_int32, P]
+        lib.shira_prepared_predict_f64.restype = ctypes.c_int
+        _ENGINE_LIB.append(lib)
+    return _ENGINE_LIB[0]
+
+
+def _adopt(bst: Any) -> Any:
+    if type(bst) is _basic.Booster:
+        bst.__class__ = Booster
+        bst.__dict__.setdefault("shira_model", None)
+        bst.__dict__.setdefault("backend", "lightgbm")
+    return bst
+
+
+_SK_DEFAULTS = {"raw_score": False, "start_iteration": 0, "num_iteration": None, "pred_leaf": False,
+                "pred_contrib": False, "validate_features": False}
+
+
+def _sk_fast(est: Any, X: Any, args: tuple, kwargs: dict) -> bool:
+    if args or any(k not in _SK_DEFAULTS or kwargs[k] != _SK_DEFAULTS[k] for k in kwargs):
+        return False
+    if not isinstance(X, np.ndarray) or X.ndim != 2 or X.dtype not in (np.float32, np.float64) or X.shape[0] < 1:
+        return False
+    if getattr(est, "_Booster", None) is None or not est.__sklearn_is_fitted__() or callable(est._objective):
+        return False
+    return X.shape[1] == est.n_features_in_ and not (set(getattr(est, "_other_params", {})) & _PREDICT_CHANGERS)
+
+
+class _AdoptPredict:
+    def predict(self, X: Any, *args: Any, **kwargs: Any) -> Any:
+        if getattr(self, "_Booster", None) is not None:
+            _adopt(self._Booster)
+        if not isinstance(self, _sk.LGBMClassifier) and _sk_fast(self, X, args, kwargs):
+            return self._Booster.predict(X)
+        return super().predict(X, *args, **kwargs)
+
+
+class _AdoptProba(_AdoptPredict):
+
+    def predict_proba(self, X: Any, *args: Any, **kwargs: Any) -> Any:
+        if getattr(self, "_Booster", None) is not None:
+            _adopt(self._Booster)
+        if _sk_fast(self, X, args, kwargs):
+            r = self._Booster.predict(X)
+            return r if self.n_classes_ > 2 else np.vstack((1.0 - r, r)).transpose()
+        return super().predict_proba(X, *args, **kwargs)
 
 
 def _train_threads(params: Any) -> int:
@@ -566,7 +916,8 @@ class _Scorer:
         self.score = np.zeros((arr.x.shape[0], n_class), dtype=np.float64)
         if getattr(arr, "init", None) is not None:
             self.score = np.array(arr.init, dtype=np.float64).reshape(self.score.shape)
-        self.params = {k: v for k, v in eff.items() if _fit.alias_to_main().get(k, k) != "verbosity"}
+        self.params = {k: v for k, v in eff.items()
+                       if _fit.alias_to_main().get(k, k) not in ("verbosity", "monotone_constraints")}
         self.params["verbosity"] = -1
         self.ds = _basic.Dataset(np.zeros((arr.x.shape[0], 1)), label=arr.y, weight=arr.w, group=arr.g,
                                  params=dict(self.params), free_raw_data=False)
@@ -684,14 +1035,25 @@ def _run(plan: SimpleNamespace) -> Booster:
     why = _rank_guard(plan)
     if why is not None:
         raise Unsupported(why)
-    if plan.linear:
+    out = None
+    if plan.linear and (not plan.linear_engine or _linear_sampled(plan)):
         try:
-            out = _first_read.fit_linear(plan)
+            pl = None
+            if getattr(plan, "linear_fr_ok", False):
+                pl = _planes.front(plan, _first_read._x32(plan.tr), _fit.engine_threads(plan.rs, int(plan.tr.x.shape[0])))
+            got = _first_read.fit_linear(plan if pl is None else pl.plan)
+            if got is not None and pl is not None:
+                text = got[0] if isinstance(got[0], str) else _final_booster(pl.plan, got[0], None, 0, {}, []).model_to_string()
+                got = (_planes.splice(text, pl), got[1] + pl.line)
+            out = got
         except FIRST_READ_ERRORS as e:
-            LOG.warning("shira.lightgbm: the first read failed (%s: %s); stock LightGBM fits this call", type(e).__name__, e)
-            raise Unsupported(f"linear_tree: the first read failed ({type(e).__name__}: {e})") from e
-        if out is None:
+            if not plan.linear_engine:
+                LOG.warning("shira.lightgbm: the first read failed (%s: %s); stock LightGBM fits this call", type(e).__name__, e)
+                raise Unsupported(f"linear_tree: the first read failed ({type(e).__name__}: {e})") from e
+            LOG.warning("shira.lightgbm: the first read failed (%s: %s); the engine fits every row", type(e).__name__, e)
+        if out is None and not plan.linear_engine:
             raise Unsupported("linear_tree: the sample would be every row (stock's fit is the same model)")
+    if out is not None:
         first_read_reason = out[1]
         LOG.info("shira.lightgbm: %s", out[1])
         if not isinstance(out[0], str):
@@ -703,15 +1065,18 @@ def _run(plan: SimpleNamespace) -> Booster:
         return bst
     try:
         starts = getattr(plan, "old", None) is not None or tr.init is not None
-        fr = _first_read.fit(plan) if _first_read.mode() and not starts else None
+        skip = starts or bool(getattr(plan, "mono_exact", False))
+        skip = skip or (bool(getattr(plan, "rf_engine", False)) and not _rf_sampled(plan))
+        skip = skip or bool(getattr(plan, "linear_engine", False))
+        fr = _first_read.fit(plan) if _first_read.mode() and not skip else None
     except FIRST_READ_ERRORS as e:
         LOG.warning("shira.lightgbm: the first read failed (%s: %s); the ordinary fit decides", type(e).__name__, e)
         fr = None
     first_read_reason = None if fr is None else fr[1]
-    if fr is None and plan.rf:
+    if fr is None and plan.rf and not plan.rf_engine:
         raise Unsupported("boosting=rf: the first-read fit did not apply")
-    if fr is None and plan.mono is not None:
-        raise Unsupported("monotone constraints: the sample would be every row (stock's fit is the same model)")
+    if fr is None and plan.mono is not None and getattr(plan, "mono_exact_why", None):
+        raise Unsupported(plan.mono_exact_why)
     if fr is None and plan.shape_route:
         raise Unsupported(f"{' / '.join(plan.shape_route)}: the general route did not apply (at or under the small-data "
                           "floor, or the first read refused the call: its reason is logged above)")
@@ -721,6 +1086,8 @@ def _run(plan: SimpleNamespace) -> Booster:
                                                         stock_params=plan.stock_params,
                                                         order_exact=True)[0]
     assert model.n_trees == plan.rounds * model.num_class
+    if plan.rf_engine:
+        model.average = True
     if plan.has_valid_arg or plan.callbacks or "early_stopping_round" in plan.p:
         return _replay(plan, model)
     return _merged(plan, _final_booster(plan, model, None, 0, defaultdict(OrderedDict), []))
@@ -841,12 +1208,19 @@ def _cv_plan(params: Any, train_set: Any, num_boost_round: int, kw: dict[str, An
         raise Unsupported(reason)
     rf = rs.cfg["boosting"] == "rf"
     if rf:
+        if not _first_read.mode():
+            raise Unsupported("boosting=rf in lgb.cv under SHIRA_LGB_MODE=ordinary (cv's rf is the first read's only)")
         why = _first_read.rf_reason(rs.cfg, tr, {})
         if why:
             raise Unsupported(why)
     q = _fit.engine_params(rs, eff)
     if rf:
         q["boosting"], q["learning_rate"] = "gbdt", _first_read.RF_ETA
+    if rs.cfg.get("extra_trees", "0") == "1":
+        if tr.cat and not _first_read.mode():
+            raise Unsupported("extra_trees with categorical features (stock's categorical draws are not reproduced)")
+        q["_shira_extra_stock"] = 2 if rs.cfg.get("enable_bundle", "1") == "1" else 3
+        q["_shira_extra_rows"] = int(tr.x.shape[0])
     if tr.cat:
         q["categorical_feature"] = list(tr.cat)
         for k in ("cat_l2", "cat_smooth"):
@@ -1639,7 +2013,7 @@ class _SklearnRoute:
         _fit.SK_DEFAULT_THREADS.reset(self.token)
 
 
-class LGBMRegressor(_sk.LGBMRegressor):
+class LGBMRegressor(_AdoptPredict, _sk.LGBMRegressor):
 
     def fit(self, X: Any, y: Any, **kwargs: Any) -> LGBMRegressor:
         with _SklearnRoute(self):
@@ -1647,7 +2021,7 @@ class LGBMRegressor(_sk.LGBMRegressor):
         return self
 
 
-class LGBMClassifier(_sk.LGBMClassifier):
+class LGBMClassifier(_AdoptProba, _sk.LGBMClassifier):
 
     def fit(self, X: Any, y: Any, **kwargs: Any) -> LGBMClassifier:
         with _SklearnRoute(self):
@@ -1655,7 +2029,7 @@ class LGBMClassifier(_sk.LGBMClassifier):
         return self
 
 
-class LGBMRanker(_sk.LGBMRanker):
+class LGBMRanker(_AdoptPredict, _sk.LGBMRanker):
 
     def fit(self, X: Any, y: Any, **kwargs: Any) -> LGBMRanker:
         with _SklearnRoute(self):

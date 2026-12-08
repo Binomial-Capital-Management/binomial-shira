@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import ctypes
 import json
 import logging
 import os
@@ -110,6 +111,9 @@ def _plan(model: Any, X: Any, y: Any, kw: dict[str, Any]) -> tuple[SimpleNamespa
     data, why = _fit.extract(X, y, kw.get("sample_weight"), model._shira_kind, eng["loss_function"].partition(":")[0])
     why = why or _degenerate_reason(data)
     why = why or _x86_reason(eng, data)
+    if why is None and float(eng.get("rsm", 1.0)) < 1.0 and _cfr._switch("cat_exact_rsm", "SHIRA_CAT_EXACT_RSM",
+                                                                          int(np.asarray(data["x"]).shape[1])) != 1:
+        why = "rsm below 1 on the exact engine is slower than stock today (switch cat_exact_rsm; SHIRA_CAT_EXACT_RSM=1 forces it)"
     if why:
         return None, why
     ev, why = _eval_pool(kw.get("eval_set"))
@@ -285,7 +289,8 @@ def _stamp(model: Any, ctl: dict) -> None:
 
 
 def _install(model: Any, fm: Any, plan: SimpleNamespace) -> None:
-    doc = export_cat.to_doc(fm.borders, fm.splits, fm.leaves, plan.data["classes"], plan.data["names"],
+    lw = getattr(fm, "leaf_weights", None) if plan.data["w"] is None else None
+    doc = export_cat.to_doc(fm.borders, fm.splits, fm.leaves, plan.data["classes"], plan.data["names"], leaf_weights=lw,
                             loss=plan.eng["loss_function"].partition(":")[0])
     export_cat.load_into(model, doc, fm.leaves)
     if plan.eng.get("boost_from_average"):
@@ -293,14 +298,19 @@ def _install(model: Any, fm: Any, plan: SimpleNamespace) -> None:
                                                                 plan.eng["loss_function"]))
     _stamp(model, plan.ctl)
     model._shira = SimpleNamespace(doc=doc, leaves=fm.leaves, data=plan.data, ctl=plan.ctl, eng=plan.eng,
-                                   learn=None, validation=None, best=None, weights_done=False,
-                                   call=getattr(plan, "call", None), record=None, busy=False)
+                                   learn=None, validation=None, best=None, weights_done=lw is not None,
+                                   call=getattr(plan, "call", None), record=None, busy=False,
+                                   engine_learn=getattr(fm, "learn", None))
 
 
 def _drop_rows(model: Any, plan: SimpleNamespace) -> None:
     st = model._shira
     assert st is not None and st.data is plan.data
     model._shira_finish()
+    el = getattr(st, "engine_learn", None)
+    if (st.learn is None and el is not None and plan.ctl["metric"] == "RMSE" and plan.data["w"] is None
+            and el.size == int(model.tree_count_)):
+        st.learn = el
     if st.learn is None:
         st.learn = _metric_history(model, _train_pool(plan.data), plan.ctl)
     st.data, st.call = None, None
@@ -344,8 +354,73 @@ class _ShiraFit:
         LOG.info("shira.catboost: %s", line)
         return True
 
+    def _predict(self, data: Any, prediction_type: Any, ntree_start: Any, ntree_end: Any, thread_count: Any,
+                 verbose: Any, parent_method_name: Any, task_type: Any = "CPU") -> Any:
+        fp = self.__dict__.get("_shira_fast")
+        f = fp.get(prediction_type) if fp is not None and ntree_start == 0 and ntree_end == 0 else None
+        if (f is not None and task_type == "CPU" and type(data) is np.ndarray and data.dtype in _ROW_TYPES
+                and data.ndim in (1, 2) and data.shape[-1] == f[1]):
+            x = np.ascontiguousarray(data if data.ndim == 2 else data[None, :])
+            out = f[0](x, _engine_threads(thread_count, x.shape[0]))
+            if out is not None:
+                return out if data.ndim == 2 else out[0]
+        out = _engine_predict(self, data, prediction_type, ntree_start, ntree_end, thread_count, task_type)
+        if out is not None:
+            return out
+        return super()._predict(data, prediction_type, ntree_start, ntree_end, thread_count, verbose,
+                                parent_method_name, task_type)
+
+    def _calc_leaf_indexes(self, data: Any, ntree_start: Any, ntree_end: Any, thread_count: Any, verbose: Any) -> Any:
+        got = _engine_ready(self, data, ntree_start, ntree_end)
+        if got is not None:
+            (fr, _, _), x, _ = got
+            return fr.leaf(x, _engine_threads(thread_count, x.shape[0])).astype(np.uint32)
+        return super()._calc_leaf_indexes(data, ntree_start, ntree_end, thread_count, verbose)
+
+    def _set_trained_model_attributes(self) -> Any:
+        self.__dict__.pop("_shira_engine", None)
+        self.__dict__.pop("_shira_fast", None)
+        self.__dict__.pop("_shira_symshap", None)
+        return super()._set_trained_model_attributes()
+
+    def _base_shrink(self, ntree_start: Any, ntree_end: Any) -> Any:
+        self.__dict__.pop("_shira_engine", None)
+        self.__dict__.pop("_shira_fast", None)
+        self.__dict__.pop("_shira_symshap", None)
+        return super()._base_shrink(ntree_start, ntree_end)
+
+    def _base_drop_unused_features(self) -> Any:
+        self.__dict__.pop("_shira_engine", None)
+        self.__dict__.pop("_shira_fast", None)
+        self.__dict__.pop("_shira_symshap", None)
+        return super()._base_drop_unused_features()
+
+    def set_leaf_values(self, new_leaf_values: Any) -> Any:
+        self.__dict__.pop("_shira_engine", None)
+        self.__dict__.pop("_shira_fast", None)
+        self.__dict__.pop("_shira_symshap", None)
+        return super().set_leaf_values(new_leaf_values)
+
+    def set_scale_and_bias(self, scale: Any, bias: Any) -> Any:
+        self.__dict__.pop("_shira_engine", None)
+        self.__dict__.pop("_shira_fast", None)
+        self.__dict__.pop("_shira_symshap", None)
+        return super().set_scale_and_bias(scale, bias)
+
     def fit(self, X: Any, y: Any = None, *args: Any, **kw: Any) -> Any:
+        self.__dict__.pop("_shira_engine", None)
+        self.__dict__.pop("_shira_fast", None)
+        self.__dict__.pop("_shira_symshap", None)
         self._shira = None
+        if not args:
+            from . import _cat_onehot
+
+            line = _cat_onehot.fit(self, X, y, kw)
+            if line is not None:
+                self._shira_fr = None
+                LOG.info("shira.catboost: %s", line)
+                _note("shira")
+                return self
         if not args and self._first_read(X, y, kw):
             _note("shira")
             return self
@@ -425,6 +500,9 @@ class _ShiraFit:
 
     def get_feature_importance(self, *args: Any, **kw: Any) -> Any:
         self._shira_finish()
+        out = _engine_shap(self, args, kw)
+        if out is not None:
+            return out
         return super().get_feature_importance(*args, **kw)
 
     def _shira_finish(self) -> None:
@@ -468,6 +546,235 @@ class _ShiraFit:
         _stamp(self, st.ctl)
         self._init_params, st.weights_done = keep, True
         assert self.tree_count_ == n_keep and self.get_scale_and_bias() == (scale, bias)
+
+
+_ENGINE_TYPES = frozenset({"RawFormulaVal", "Exponent", "Probability", "Class"})
+_BINARY_LOSSES = frozenset({"Logloss", "CrossEntropy"})
+SMALL_ROWS = 256
+
+
+_ROW_TYPES = (np.dtype(np.float32), np.dtype(np.float64))
+_X86 = platform.machine().lower() in ("x86_64", "amd64")
+
+
+def _engine_threads(thread_count: Any, n: int) -> int:
+    if n < SMALL_ROWS:
+        return 1
+    have = max(1, len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else (os.cpu_count() or 1))
+    return have if thread_count is None or int(thread_count) <= 0 else min(int(thread_count), have)
+
+
+def _engine_build(model: Any) -> Any:
+    from shira_cpp import outputs_cpp
+    if any(len(f()) for f in (model._get_cat_feature_indices, model._get_text_feature_indices,
+                              model._get_embedding_feature_indices)):
+        return "categorical / text / embedding features"
+    scale, bias = model.get_scale_and_bias()
+    if float(scale) != 1.0 or np.asarray(bias).size != 1:
+        return "scale != 1 or a vector output"
+    nf = len(model.feature_names_)
+    view = SimpleNamespace(save_model=lambda path, format="json": _core.CatBoost.save_model(model, path, format=format))
+    try:
+        fr = outputs_cpp.from_catboost_api(model, nf)
+        if fr is None:
+            fr = outputs_cpp.from_catboost(view, nf)
+    except (AssertionError, NotImplementedError, KeyError, TypeError, ValueError, IndexError) as e:
+        return f"the model's trees ({type(e).__name__}: {e})"
+    if fr.n_trees != int(model.tree_count_):
+        return "tree count"
+    return fr, str(model._object._get_loss_function_name()), nf
+
+
+def _engine_ready(model: Any, data: Any, ntree_start: Any, ntree_end: Any) -> Any:
+    if not isinstance(data, np.ndarray) or data.ndim not in (1, 2) or data.dtype not in (np.float32, np.float64):
+        return None
+    if not model.is_fitted() or ntree_start != 0 or ntree_end not in (0, model.tree_count_):
+        return None
+    eng = model.__dict__.get("_shira_engine")
+    if eng is None or eng[0] != model.tree_count_:
+        got = _engine_build(model)
+        if isinstance(got, str):
+            LOG.debug("shira.catboost: predicts on stock CatBoost: %s", got)
+        eng = (model.tree_count_, got)
+        model.__dict__["_shira_engine"] = eng
+    if isinstance(eng[1], str):
+        return None
+    fr, loss, nf = eng[1]
+    single = data.ndim == 1
+    x = data[None, :] if single else data
+    if x.shape[1] != nf:
+        return None
+    return eng[1], np.ascontiguousarray(x, dtype=np.float32), single
+
+
+def _convert(raw: np.ndarray, kind: int) -> np.ndarray:
+    from shira_cpp import outputs_cpp
+    lib = outputs_cpp._lib()
+    if not getattr(lib, "_shira_cat_convert_typed", False):
+        P = ctypes.c_void_p
+        lib.shira_lgb_convert.argtypes = [P, ctypes.c_int64, ctypes.c_int32, ctypes.c_int32, ctypes.c_double, P]
+        lib.shira_lgb_convert.restype = ctypes.c_int
+        lib._shira_cat_convert_typed = True
+    out = np.empty_like(raw)
+    if lib.shira_lgb_convert(raw.ctypes.data, raw.shape[0], 1, kind, 1.0, out.ctypes.data) != 0:
+        raise RuntimeError("shira_lgb_convert failed")
+    return out
+
+
+def _sym_only(model: Any) -> dict | None:
+    e = model.__dict__.get("_shira_symshap")
+    if e is not None and e[0] == model.tree_count_:
+        return e[1]
+    from shira_cpp import outputs_cpp
+    sy = None
+    if not any(len(f()) for f in (model._get_cat_feature_indices, model._get_text_feature_indices,
+                                  model._get_embedding_feature_indices)):
+        nf = len(model.feature_names_)
+        parts = outputs_cpp.catboost_api_parts(model, nf)
+        sy = None if parts is None else outputs_cpp.sym_from_parts(parts, nf)
+    model.__dict__["_shira_symshap"] = (model.tree_count_, sy)
+    return sy
+
+
+_FSTR_SIG: list = []
+_FSTR_DEFAULT = {"prettified": False, "verbose": False, "fstr_type": None, "shap_mode": "Auto", "model_output": "Raw",
+                 "interaction_indices": None, "shap_calc_type": "Regular", "reference_data": None, "log_cout": None,
+                 "log_cerr": None}
+
+
+def _engine_shap(model: Any, args: tuple, kw: dict) -> Any:
+    import inspect
+
+    from shira_cpp import outputs_cpp
+    if os.environ.get("SHIRA_CAT_MODE", "").strip().lower() == "ordinary":
+        return None
+    if not _FSTR_SIG:
+        _FSTR_SIG.append(inspect.signature(_core.CatBoost.get_feature_importance))
+    try:
+        b = _FSTR_SIG[0].bind(model, *args, **kw)
+    except TypeError:
+        return None
+    a = b.arguments
+    t = a.get("type", _core.EFstrType.FeatureImportance)
+    if not (t == "ShapValues" or t is _core.EFstrType.ShapValues):
+        return None
+    if any(k in a and a[k] != v for k, v in _FSTR_DEFAULT.items()):
+        return None
+    pool = a.get("data")
+    if not isinstance(pool, _core.Pool) or any(len(f()) for f in (pool.get_cat_feature_indices,
+                                                                   pool.get_text_feature_indices,
+                                                                   pool.get_embedding_feature_indices)):
+        return None
+    if pool.get_baseline() is not None and np.asarray(pool.get_baseline()).size:
+        return None
+    data = pool.get_features()
+    if not isinstance(data, np.ndarray) or data.ndim != 2:
+        return None
+    tc = a.get("thread_count", -1)
+    eng = model.__dict__.get("_shira_engine")
+    if eng is None or eng[0] != model.tree_count_:
+        sy = _sym_only(model)
+        if sy is not None and data.shape[1] == sy["nf"]:
+            out = outputs_cpp.sym_shap(sy, data, _engine_threads(tc, data.shape[0]))
+            if out is not None:
+                return out
+    got = _engine_ready(model, data, 0, 0)
+    if got is None:
+        return None
+    (fr, _, _), x, _ = got
+    if fr.sym is None or fr.cover is None or fr.n_groups != 1:
+        return None
+    return fr.shap(x, _engine_threads(tc, x.shape[0]), mode=2)
+
+
+def _engine_predict(model: Any, data: Any, ptype: Any, ntree_start: Any, ntree_end: Any, thread_count: Any,
+                    task_type: Any) -> Any:
+    if task_type != "CPU" or ptype not in _ENGINE_TYPES or (ptype == "Exponent" and _X86):
+        return None
+    got = _engine_ready(model, data, ntree_start, ntree_end)
+    if got is None:
+        return None
+    (fr, loss, _), x, single = got
+    if ptype in ("Probability", "Class") and (loss not in _BINARY_LOSSES or model.get_probability_threshold() != 0.5):
+        return None
+    nt = _engine_threads(thread_count, x.shape[0])
+    raw = np.ascontiguousarray(fr.predict_float(x, nt), dtype=np.float64)
+    out = _finish(model, ptype, raw, np.asarray(model.classes_) if ptype == "Class" else None, nt)
+    if ntree_end == 0:
+        _fast_set(model, fr, ptype)
+    return out[0] if single else out
+
+
+def _finish(model: Any, ptype: str, raw: np.ndarray, classes: Any, threads: int) -> np.ndarray:
+    if ptype == "RawFormulaVal":
+        return raw
+    if ptype == "Exponent":
+        return _convert(raw, 2)
+    if ptype == "Probability" and _proba2() is not None:
+        out = np.empty((raw.shape[0], 2))
+        if _proba2()(raw.ctypes.data, raw.shape[0], threads, out.ctypes.data) != 0:
+            raise RuntimeError("shira_cat_proba2 failed")
+        return out
+    if ptype == "Probability":
+        p = _convert(raw, 1)
+        return np.column_stack((1.0 - p, p))
+    return classes[(raw > 0).astype(np.intp)]
+
+
+def _proba2() -> Any:
+    from shira_cpp import outputs_cpp
+    lib = outputs_cpp._lib()
+    if not hasattr(lib, "shira_cat_proba2"):
+        return None
+    f = lib.shira_cat_proba2
+    if not getattr(lib, "_shira_proba2_typed", False):
+        f.argtypes = [ctypes.c_void_p, ctypes.c_int64, ctypes.c_int32, ctypes.c_void_p]
+        f.restype = ctypes.c_int
+        lib._shira_proba2_typed = True
+    return f
+
+
+def _fast_set(model: Any, fr: Any, ptype: str) -> None:
+    from shira_cpp import outputs_cpp
+    if fr.sym is None or fr.n_groups != 1:
+        return
+    cut8, lt = fr._sym_cut8(), fr.lut()
+    if cut8 is None or lt is None:
+        return
+    sy, P = fr.sym, outputs_cpp._ptr
+    pre = (P(sy["depth"]), sy["depth"].size, P(sy["soff"]), P(sy["feat"]), P(cut8), P(sy["loff"]), P(sy["leaf"]),
+           P(lt), P(fr.thr_off), P(fr.thr), fr.op_le)
+    post = (fr.nf, float(fr.base[0]), int(fr.pred_mode == 3))
+    lib = outputs_cpp._lib()
+    fn = lib.shira_sym_predict_lut_f32
+    fn64 = getattr(lib, "shira_sym_predict_lut_f64", None)
+    fnp = getattr(lib, "shira_sym_predict_lut_proba_f64", None) if ptype == "Probability" else None
+    if fn64 is not None and not getattr(lib, "_shira_lut64_typed", False):
+        fn64.argtypes, fn64.restype = fn.argtypes, ctypes.c_int
+        if hasattr(lib, "shira_sym_predict_lut_proba_f64"):
+            lib.shira_sym_predict_lut_proba_f64.argtypes = fn.argtypes
+            lib.shira_sym_predict_lut_proba_f64.restype = ctypes.c_int
+        lib._shira_lut64_typed = True
+    classes = np.asarray(model.classes_) if ptype == "Class" else None
+
+    def call(x: np.ndarray, threads: int, _keep: Any = (fr, cut8, lt)) -> Any:
+        if ptype == "Class" and model.get_probability_threshold() != 0.5:
+            return None
+        if fnp is not None and x.dtype == np.float64:
+            pr = np.empty((x.shape[0], 2))
+            if fnp(*pre, x.ctypes.data, x.shape[0], *post, threads, pr.ctypes.data) == 0:
+                return pr
+        raw = np.empty(x.shape[0])
+        f = fn
+        if x.dtype == np.float64 and fn64 is not None:
+            f = fn64
+        elif x.dtype != np.float32:
+            x = np.ascontiguousarray(x, dtype=np.float32)
+        if f(*pre, x.ctypes.data, x.shape[0], *post, threads, raw.ctypes.data) != 0:
+            raise RuntimeError("shira_sym_predict_lut_f32 failed")
+        return _finish(model, ptype, raw, classes, threads)
+
+    model.__dict__.setdefault("_shira_fast", {})[ptype] = (call, fr.nf)
 
 
 class CatBoost(_ShiraFit, _core.CatBoost):
@@ -514,7 +821,10 @@ def fit_folds(params: dict, X: Any, y: Any, folds: list, sample_weight: Any = No
               kind: str = "regressor") -> list:
     cls = {"regressor": CatBoostRegressor, "classifier": CatBoostClassifier, "generic": CatBoost}[kind]
     assert len(folds) >= 1, "at least one fold"
-    eng, ctl, why = _fit.resolve(params, kind, min(b - a for a, b in folds))
+    eng, ctl, why = _fit.resolve(params, kind, min(b - a for a, b in folds), has_eval=False)
+    rates = None
+    if why is None:
+        eng, rates, why = _fold_rates(params, kind, folds, eng)
     if why is None:
         why = _fit.random_rows_reason(_fit.normalize(params)[0], eng["bootstrap_type"], max(b - a for a, b in folds))
     data = None
@@ -539,12 +849,32 @@ def fit_folds(params: dict, X: Any, y: Any, folds: list, sample_weight: Any = No
         part = dict(data, x=data["x"][a:b], y=data["y"][a:b], w=None if data["w"] is None else data["w"][a:b])
         xs = X.iloc[a:b] if hasattr(X, "iloc") else X[a:b]
         call = (xs, y[a:b], {} if sample_weight is None else {"sample_weight": sample_weight[a:b]})
-        _install(model, fm, SimpleNamespace(eng=eng, ctl=ctl, data=part, eval_pool=None, call=call))
+        eng_k, ctl_k = eng, ctl
+        if rates is not None:
+            eng_k = {k: v for k, v in eng.items() if k != "shira_lr_folds"} | {"learning_rate": rates[len(models)]}
+            ctl_k = dict(ctl, learning_rate=rates[len(models)])
+        _install(model, fm, SimpleNamespace(eng=eng_k, ctl=ctl_k, data=part, eval_pool=None, call=call))
         model._init_params = keep
         models.append(model)
     _note("shira")
     assert len(models) == len(folds)
     return models
+
+
+def _fold_rates(params: dict, kind: str, folds: list, eng: dict) -> tuple[dict, list | None, str | None]:
+    if "learning_rate" in _fit.normalize(params)[0]:
+        return eng, None, None
+    per = [_fit.resolve(params, kind, b - a, has_eval=False) for a, b in folds]
+    why = next((r[2] for r in per if r[2] is not None), None)
+    if why is not None:
+        return eng, None, why
+    rates = [float(r[0]["learning_rate"]) for r in per]
+    assert len(rates) == len(folds) and min(rates) > 0.0
+    if len(set(rates)) == 1:
+        return eng, None, None
+    if eng.get("boosting_type", "Plain") != "Plain":
+        return eng, None, "fit_folds: per-fold automatic learning rates with Ordered boosting (the engine: Plain only)"
+    return dict(eng, shira_lr_folds=rates), rates, None
 
 
 def _stock_fold(cls: Any, kind: str, params: dict, X: Any, y: Any, w: Any, a: int, b: int) -> Any:

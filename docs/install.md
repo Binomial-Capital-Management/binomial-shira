@@ -15,8 +15,8 @@ Download the wheel for your platform from the [Releases page](https://github.com
 ```
 python3.13 -m venv .venv
 source .venv/bin/activate
-pip install shira-0.1.0-py313-none-macosx_15_0_arm64.whl        # Mac
-pip install shira-0.1.0-py313-none-manylinux_2_28_x86_64.whl    # Linux
+pip install shira-0.2.0-py313-none-macosx_15_0_arm64.whl        # Mac
+pip install shira-0.2.0-py313-none-manylinux_2_28_x86_64.whl    # Linux
 ```
 
 pip also installs the versions of the stock libraries that SHIRA is built against:

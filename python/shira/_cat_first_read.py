@@ -148,12 +148,21 @@ EXPLICIT_ROWS = ("SHIRA_CAT_FIRST_READ_ROWS", "SHIRA_CAT_FIRST_READ_ROWS_CAT", "
                  "SHIRA_CAT_FIRST_READ_ROWS_POISSON")
 
 
+def eighth_sample(n: int, features: int, m: int, cat: bool, loss: str | None) -> int:
+    assert n >= 1 and m >= 0
+    floor = _switch("cat_first_read_rows_eighth_floor", "SHIRA_CAT_FIRST_READ_ROWS_EIGHTH_FLOOR", features)
+    if floor <= 0 or cat or loss == "Poisson" or any(os.environ.get(v, "") for v in EXPLICIT_ROWS):
+        return m
+    return min(m, max(floor, n // 8))
+
+
 def choose_rows(model: Any, d: tuple, kw: dict, loss: str | None, refused: bool = False) -> tuple[int, str | None]:
     n, F = d[3], d[4]
     assert n >= 1 and F >= 1
     if (why := small_floor_why(n, F)):
         return 0, why
-    m = small_sample(n, F, sample_rows(F, _cat_data(model, kw, d[0]), _sample_loss(model, loss)))
+    cat, sl = _cat_data(model, kw, d[0]), _sample_loss(model, loss)
+    m = eighth_sample(n, F, small_sample(n, F, sample_rows(F, cat, sl)), cat, loss)
     lo = small_min_rows(n, F, min_rows(F))
     if m < 1 or n <= m or n < lo:
         return 0, f"{n} rows: under the first read's row bound ({max(lo, m + 1)})"
@@ -188,6 +197,8 @@ def _loss(model: Any, y: Any = None) -> str | None:
         return None if r is None else r[0]
     if kind == "classifier" and given == "MultiClass":
         return "MultiClass"
+    if kind == "classifier" and given == "MultiClassOneVsAll":
+        return "MultiClassOneVsAll"
     if kind == "classifier" and given == "CrossEntropy":
         return "CrossEntropy"
     if kind == "classifier" and given in (None, "Logloss"):
@@ -212,6 +223,7 @@ def _quantile_params(given: Any) -> tuple[float, float] | None:
 REG_LOSSES = ("Huber", "Poisson", "Tweedie")
 REG_LOSSES = REG_LOSSES + ("Lq", "Expectile")
 REG_LOSSES = REG_LOSSES + ("LogCosh",)
+MC_LOSSES = ("MultiClass", "MultiClassOneVsAll")
 
 
 def _reg_params(given: Any) -> tuple[str, float] | None:
@@ -346,6 +358,26 @@ def _mc_why(model: Any, y: np.ndarray, n: int, F: int, depth: int, cat: bool = F
                                  "cat_first_read_mc_min_rows; SHIRA_CAT_FIRST_READ_MC_MIN_ROWS=0 forces it)")
 
 
+def _ova_why(model: Any, d: tuple, kw: dict, n: int, F: int, depth: int, cat: bool) -> str | None:
+    y = d[1]
+    K = int(np.unique(y).size)
+    if K < 2 or K > 32 or np.asarray(y).dtype.kind not in "iu":
+        return f"MultiClassOneVsAll with {K} classes or labels that are not integers (2 to 32 integer classes)"
+    p = model._init_params
+    if depth > 8 or cat or any(k in p for k in CLASS_WEIGHTS) or p.get("boost_from_average") is True:
+        return "MultiClassOneVsAll with depth over 8, categorical columns, class weights or boost_from_average"
+    if int(p.get("leaf_estimation_iterations") or 1) != 1:
+        return "MultiClassOneVsAll with several leaf steps (not yet)"
+    if int(np.unique(y[_stride(n, sample_rows(F, cat))]).size) != K:
+        return "a class missing from the stride sample"
+    why = _engine_shapes_why(model, d, "MultiClassOneVsAll", kw)
+    if why:
+        return f"MultiClassOneVsAll: SHIRA's engine does not grow the sample's shapes here ({why})"
+    lo = _switch("cat_first_read_mc_min_rows", "SHIRA_CAT_FIRST_READ_MC_MIN_ROWS", F)
+    return None if n >= lo else (f"MultiClassOneVsAll on {n} rows: under cat_first_read_mc_min_rows "
+                                 "(SHIRA_CAT_FIRST_READ_MC_MIN_ROWS=0 forces it)")
+
+
 def why_not(model: Any, X: Any, y: Any, kw: dict, refused: bool = False) -> str | None:
     if not mode_on():
         return "SHIRA_CAT_MODE=ordinary"
@@ -400,6 +432,8 @@ def why_not(model: Any, X: Any, y: Any, kw: dict, refused: bool = False) -> str 
     loss = _loss(model, d[1])
     if loss == "MultiClass":
         return _mc_why(model, d[1], n, F, depth, cat)
+    if loss == "MultiClassOneVsAll":
+        return _ova_why(model, d, kw, n, F, depth, cat)
     if loss == "Quantile":
         return _q_why(model, d, F, depth)
     if loss in REG_LOSSES:
@@ -631,16 +665,174 @@ def _sample_fit(model: Any, stock_fit: Any, d: tuple, rows: np.ndarray, lr: floa
 
 
 ENGINE_SHAPE_ERRORS = (AssertionError, ValueError, RuntimeError, TypeError, ArithmeticError)
+GROWN_PARAMS = frozenset(("iterations", "n_estimators", "num_boost_round", "num_trees", "learning_rate", "eta", "depth",
+                          "max_depth", "max_leaves", "num_leaves", "l2_leaf_reg", "reg_lambda", "min_data_in_leaf",
+                          "min_child_samples", "border_count", "max_bin", "grow_policy", "thread_count", "n_jobs",
+                          "random_seed", "random_state", "verbose", "silent", "logging_level", "loss_function", "objective",
+                          "allow_writing_files", "train_dir", "task_type"))
+
+
+def _grown_shapes_why(model: Any, d: tuple, loss: str, kw: dict) -> str | None:
+    pol = _p(model, "grow_policy")
+    if pol not in ("Depthwise", "Lossguide"):
+        return "not grow_policy Depthwise / Lossguide"
+    if _switch("cat_first_read_shapes_grown", "SHIRA_CAT_FIRST_READ_SHAPES_GROWN", d[4]) != 1:
+        return "switch cat_first_read_shapes_grown off"
+    if loss != "RMSE" or _cat_data(model, kw, d[0]) or not isinstance(d[0], np.ndarray):
+        return "loss, categorical columns or X outside the grown-shapes route"
+    if kw.get("eval_set") is not None or kw.get("early_stopping_rounds") is not None:
+        return "an eval set or early stopping (the grown-shapes route: not yet)"
+    other = sorted(k for k, v in model._init_params.items() if v is not None and k not in GROWN_PARAMS)
+    if other:
+        return f"constructor parameters outside the grown-shapes route: {other}"
+    if str(model._init_params.get("task_type", "CPU")) != "CPU" or str(_p(model, "loss_function", "RMSE")) != "RMSE":
+        return "task_type or loss outside the grown-shapes route"
+    return None
+
+
+def _f32_at_most(thr: float, strict: bool) -> np.float32:
+    b = np.float32(thr)
+    if float(b) > thr or (strict and float(b) >= thr):
+        b = np.nextafter(b, np.float32(-np.inf), dtype=np.float32)
+    return b
+
+
+def _lgb_nodes(root: dict, used: list) -> tuple:
+    out: list = [None]
+    stack = [(root, out, 0)]
+    steps = 0
+    while stack:
+        js, holder, at = stack.pop()
+        steps += 1
+        assert steps <= 1 << 17
+        if "leaf_value" in js and "split_feature" not in js:
+            holder[at] = (float(js["leaf_value"]), float(js.get("leaf_count", 0)))
+            continue
+        assert js["decision_type"] == "<=", "a LightGBM split other than <="
+        f, b = int(js["split_feature"]), _f32_at_most(float(js["threshold"]), False)
+        used[f].add(float(b))
+        node = [f, float(b), None, None]
+        holder[at] = node
+        stack.append((js["left_child"], node, 2))
+        stack.append((js["right_child"], node, 3))
+    return _freeze(out[0])
+
+
+def _xgb_nodes(root: dict, used: list) -> tuple:
+    out: list = [None]
+    stack = [(root, out, 0)]
+    steps = 0
+    while stack:
+        js, holder, at = stack.pop()
+        steps += 1
+        assert steps <= 1 << 17
+        if "leaf" in js:
+            holder[at] = (float(js["leaf"]), float(js.get("cover", 0.0)))
+            continue
+        f, b = int(str(js["split"]).lstrip("f")), _f32_at_most(float(js["split_condition"]), True)
+        used[f].add(float(b))
+        kids = {int(c["nodeid"]): c for c in js["children"]}
+        node = [f, float(b), None, None]
+        holder[at] = node
+        stack.append((kids[int(js["yes"])], node, 2))
+        stack.append((kids[int(js["no"])], node, 3))
+    return _freeze(out[0])
+
+
+def _freeze(node: Any) -> tuple:
+    if len(node) == 2:
+        return node
+    stack, steps = [node], 0
+    while stack:
+        cur = stack.pop()
+        steps += 1
+        assert steps <= 1 << 17
+        for k in (2, 3):
+            if isinstance(cur[k], list):
+                stack.append(cur[k])
+    return node
+
+
+def _grown_sample_fit(model: Any, d: tuple, rows: np.ndarray, lr: float | None, loss: str, th: int, kw: dict) -> bool:
+    import json as _json
+
+    from . import catboost as scb
+    from . import export_cat
+
+    pol = str(_p(model, "grow_policy"))
+    iters, depth = int(_p(model, "iterations", 1000)), int(_p(model, "depth", 6))
+    rate = float(lr if lr is not None else _p(model, "learning_rate", 0.03))
+    l2 = float(_p(model, "l2_leaf_reg", 3.0))
+    mdl = int(_p(model, "min_data_in_leaf", 1))
+    bins = int(_p(model, "border_count", 254))
+    seed = int(_p(model, "random_seed", 0) or 0)
+    Xs = np.array(d[0][rows], dtype=np.float32, copy=True)
+    ys = np.ascontiguousarray(d[1][rows], dtype=np.float32)
+    ws = None if d[2] is None else np.ascontiguousarray(d[2][rows], dtype=np.float32)
+    nanc = np.isnan(Xs).any(axis=0)
+    for f in np.flatnonzero(nanc):
+        col = Xs[:, f]
+        low = np.nanmin(col) if bool(np.isfinite(col).any()) else np.float32(0.0)
+        col[np.isnan(col)] = np.float32(low - max(1.0, abs(float(low))))
+    gth = max(1, min(th, _switch("cat_first_read_grown_threads", "SHIRA_CAT_FIRST_READ_GROWN_THREADS", d[4])))
+    used: list = [set() for _ in range(Xs.shape[1])]
+    try:
+        if pol == "Lossguide":
+            from . import lightgbm as slg
+
+            g = slg.LGBMRegressor(n_estimators=iters, learning_rate=rate, num_leaves=int(_p(model, "max_leaves", 31)),
+                                  max_depth=depth, reg_lambda=l2, min_child_samples=mdl, min_child_weight=0.0,
+                                  max_bin=min(255, bins + 1), n_jobs=gth, random_state=seed, verbose=-1)
+            g.fit(Xs, ys, sample_weight=ws)
+            if slg.last_backend != "shira":
+                return False
+            trees = [_lgb_nodes(t["tree_structure"], used) for t in g.booster_.dump_model()["tree_info"]]
+        else:
+            from . import xgboost as sxg
+
+            g = sxg.XGBRegressor(n_estimators=iters, learning_rate=rate, max_depth=depth, reg_lambda=l2,
+                                 min_child_weight=float(mdl), tree_method="hist", max_bin=min(256, bins + 1), n_jobs=gth,
+                                 random_state=seed)
+            g.fit(Xs, ys, sample_weight=ws)
+            if sxg.last_backend != "shira":
+                return False
+            trees = [_xgb_nodes(_json.loads(t), used) for t in g.get_booster().get_dump(dump_format="json", with_stats=True)]
+        if len(trees) != iters or any(len(t) != 4 for t in trees):
+            return False
+        borders = [np.array(sorted(u), dtype=np.float32) for u in used]
+        doc = export_cat.to_doc_trees(borders, trees, list(model.feature_names_) if model.feature_names_ else None,
+                                      [bool(v) for v in nanc])
+        export_cat.load_doc(model, doc)
+    except ENGINE_SHAPE_ERRORS as e:
+        LOG.warning("shira.catboost: the grown shapes did not apply (%s: %s); today's route", type(e).__name__, e)
+        return False
+    scb._stamp(model, {"seed": seed, "learning_rate": rate})
+    _engine_record(model, d, rows, lr)
+    model._shira_grown_doc = doc
+    assert int(model.tree_count_) == iters
+    return True
+
+
 LOG = logging.getLogger("shira.catboost")
 
 
 def _engine_shapes_why(model: Any, d: tuple, loss: str, kw: dict) -> str | None:
     sw = _switch("cat_first_read_shapes_engine", "SHIRA_CAT_FIRST_READ_SHAPES_ENGINE", d[4])
-    if sw not in (1, 2):
+    rsm = _rsm_below_one(model) and loss in ("RMSE", "Logloss") and _switch(
+        "cat_first_read_shapes_engine_rsm", "SHIRA_CAT_FIRST_READ_SHAPES_ENGINE_RSM", d[4]) == 1
+    mc = loss in MC_LOSSES and _switch("cat_first_read_shapes_engine_mc", "SHIRA_CAT_FIRST_READ_SHAPES_ENGINE_MC", d[4]) == 1
+    item24 = (loss == "Poisson" or str(_p(model, "boosting_type", "Plain")) == "Ordered" or rsm or mc)
+    if sw not in (1, 2) and not item24:
         return "switch cat_first_read_shapes_engine off"
-    if sw == 2 and loss != "Logloss":
+    ordered = str(_p(model, "boosting_type", "Plain")) == "Ordered" and loss == "RMSE" and _switch(
+        "cat_first_read_shapes_engine_ordered", "SHIRA_CAT_FIRST_READ_SHAPES_ENGINE_ORDERED", d[4]) == 1
+    poisson = loss == "Poisson" and _switch("cat_first_read_shapes_engine_poisson",
+                                            "SHIRA_CAT_FIRST_READ_SHAPES_ENGINE_POISSON", d[4]) == 1
+    if str(_p(model, "boosting_type", "Plain")) == "Ordered" and not ordered:
+        return "boosting_type Ordered: switch cat_first_read_shapes_engine_ordered off, or a loss other than RMSE"
+    if sw == 2 and loss != "Logloss" and not (ordered or poisson or rsm or mc):
         return "switch cat_first_read_shapes_engine 2: the two-class classifier only"
-    if loss not in ("RMSE", "Logloss") or _cat_data(model, kw, d[0]) or not isinstance(d[0], np.ndarray):
+    if (loss not in ("RMSE", "Logloss") and not poisson and not mc) or _cat_data(model, kw, d[0]) or not isinstance(d[0], np.ndarray):
         return "loss, categorical columns or X the engine's shapes do not take"
     if (kw.get("eval_set") is not None or kw.get("early_stopping_rounds") is not None) and _switch(
             "cat_first_read_shapes_engine_eval", "SHIRA_CAT_FIRST_READ_SHAPES_ENGINE_EVAL", d[4]) != 1:
@@ -651,7 +843,17 @@ def _engine_shapes_why(model: Any, d: tuple, loss: str, kw: dict) -> str | None:
         return "the CatBoost library's build text was not found once: stock's sample fit"
     if loss == "Logloss" and not np.array_equal(np.unique(d[1]), np.array([0, 1])):
         return "Logloss labels other than 0 / 1 (not yet)"
+    if mc and (np.asarray(d[1]).dtype.kind not in "iu" or any(k in model._init_params for k in CLASS_WEIGHTS)):
+        return f"{loss}: labels that are not integers, or class weights (the engine's shapes: not yet)"
+    if mc and (kw.get("eval_set") is not None or kw.get("early_stopping_rounds") is not None):
+        return f"{loss} with an eval set or early stopping (the engine's shapes: not yet)"
     return None
+
+
+def _rsm_below_one(model: Any) -> bool:
+    p = model._init_params
+    v = p.get("rsm", p.get("colsample_bylevel"))
+    return v is not None and float(np.float32(v)) < 1.0
 
 
 def _engine_sample_fit(model: Any, d: tuple, rows: np.ndarray, lr: float | None, loss: str, th: int,
@@ -666,26 +868,49 @@ def _engine_sample_fit(model: Any, d: tuple, rows: np.ndarray, lr: float | None,
         params["learning_rate"] = lr
     if kw.get("early_stopping_rounds") is not None:
         params["early_stopping_rounds"] = kw["early_stopping_rounds"]
+    sb = _switch("cat_first_read_sample_borders", "SHIRA_CAT_FIRST_READ_SAMPLE_BORDERS", d[4])
+    under = _switch("cat_first_read_sample_borders_under_rows", "SHIRA_CAT_FIRST_READ_SAMPLE_BORDERS_UNDER_ROWS", d[4])
+    if sb > 0 and int(rows.size) < under and "border_count" not in params and "max_bin" not in params:
+        params["border_count"] = int(sb)
     if loss == "Logloss":
         params.pop("loss_function", None)
         params.pop("eval_metric", None)
+    if str(params.get("boosting_type", "Plain")) == "Ordered":
+        params.pop("boosting_type", None)
+    if loss == "Poisson":
+        params.pop("loss_function", None)
+        params.pop("eval_metric", None)
+        params.setdefault("learning_rate", 0.03)
+    if loss in MC_LOSSES:
+        for k in ("loss_function", "eval_metric", "bootstrap_type", "subsample", "bagging_temperature", "mvs_reg"):
+            params.pop(k, None)
+        params["bootstrap_type"] = "No"
+        params.setdefault("learning_rate", 0.03)
     eng, ctl, why = cf.resolve(params, "regressor", int(rows.size), kw.get("eval_set") is not None)
     if why is not None or eng is None or ctl is None:
         LOG.info("shira.catboost: stock's sample fit (%s)", why)
         return False
     if loss == "Logloss":
         eng = dict(eng, loss_function="Logloss", boost_from_average=False, learning_rate=float(np.float32(eng["learning_rate"])))
+    if loss == "Poisson":
+        eng = dict(eng, loss_function="Poisson", boost_from_average=False, learning_rate=float(np.float32(eng["learning_rate"])))
+    classes = None
+    if loss in MC_LOSSES:
+        eng = dict(eng, loss_function=loss, boost_from_average=False, learning_rate=float(np.float32(eng["learning_rate"])))
+        classes = [int(c) for c in np.unique(d[1])]
     y_s = d[1][rows].astype(np.float64)
+    if classes is not None:
+        y_s = np.searchsorted(np.asarray(classes), np.asarray(d[1][rows])).astype(np.float64)
     try:
         data, why = cf.extract(np.ascontiguousarray(d[0][rows]), y_s, None if d[2] is None else d[2][rows], "generic", loss)
         assert why is None, why
         fm = cf.engine(data, eng, th)[0]
-        doc = export_cat.to_doc(fm.borders, fm.splits, fm.leaves, [0, 1] if loss == "Logloss" else None, data["names"],
+        doc = export_cat.to_doc(fm.borders, fm.splits, fm.leaves, [0, 1] if loss == "Logloss" else classes, data["names"],
                                 loss=loss)
     except ENGINE_SHAPE_ERRORS as e:
         LOG.warning("shira.catboost: the engine's shapes did not apply (%s: %s); stock's sample fit", type(e).__name__, e)
         return False
-    lw = export_cat.leaf_weights(data["x"], data["w"], doc)
+    lw = export_cat.leaf_weights(data["x"], data["w"], doc, th)
     for tree, v in zip(doc["oblivious_trees"], lw):
         tree["leaf_weights"] = [float(x) for x in v]
     export_cat.load_into(model, doc, fm.leaves)
@@ -791,6 +1016,8 @@ def _values(model: Any, X: np.ndarray, y: np.ndarray, loss: str, th: int,
 
     if loss == "MultiClass":
         return _values_mc(model, X, y, th, w)
+    if loss == "MultiClassOneVsAll":
+        return _values_ova(model, X, y, th, w)
     if loss == "Quantile":
         return _values_qx(model, X, y, th, w)
     if loss in REG_LOSSES:
@@ -901,6 +1128,28 @@ def _values_mc(model: Any, X: np.ndarray, y: np.ndarray, th: int, w: np.ndarray 
                                                 float(model.learning_rate_), lam, th)
     assert flat.size == model.get_leaf_values().size and np.isfinite(flat).all()
     return flat, [0.0] * int(cls.size), t1 - t0, time.perf_counter() - t1
+
+
+def _values_ova(model: Any, X: np.ndarray, y: np.ndarray, th: int, w: np.ndarray | None) -> tuple:
+    from shira_cpp import node_stats_cpp
+
+    t0 = time.perf_counter()
+    ids8, nl = _ids8(model, X, th)
+    t1 = time.perf_counter()
+    cls = np.asarray(model.classes_)
+    order = np.argsort(cls, kind="stable")
+    yk = order[np.clip(np.searchsorted(cls[order], np.asarray(y)), 0, cls.size - 1)]
+    assert np.array_equal(cls[yk], np.asarray(y)) and ids8.shape[0] == model.tree_count_
+    w64 = None if w is None else np.asarray(w, dtype=np.float32).astype(np.float64)
+    scale = 1.0 if w64 is None else float(w64.sum()) / len(y)
+    lam = float(np.float32(float(model.get_all_params()["l2_leaf_reg"]) * scale))
+    K, T = int(cls.size), int(model.tree_count_)
+    per = [node_stats_cpp.cat_logloss_onestep(ids8, nl, (yk == k).astype(np.float64), w64, 0.0, float(model.learning_rate_),
+                                              lam, th) for k in range(K)]
+    off = np.concatenate([[0], np.cumsum(nl)]).astype(np.int64)
+    flat = np.concatenate([np.stack([p[off[t]:off[t + 1]] for p in per], axis=1).ravel() for t in range(T)])
+    assert flat.size == model.get_leaf_values().size and np.isfinite(flat).all()
+    return flat, [0.0] * K, t1 - t0, time.perf_counter() - t1
 
 
 def _nudged_quantile(v: np.ndarray, alpha: float, delta: float) -> float:
@@ -1072,10 +1321,14 @@ def _ids8(model: Any, X: Any, th: int) -> tuple[np.ndarray, np.ndarray]:
     return out, nl
 
 
-def _json_doc(model: Any) -> dict:
+def _json_doc(model: Any, fresh: bool = False) -> dict:
     import json
     import tempfile
 
+    kept = getattr(model, "_shira_grown_doc", None)
+    if (not fresh and kept is not None and os.environ.get("SHIRA_CAT_GROWN_DOC_CACHE", "1") != "0"
+            and len(kept.get("trees", ())) == int(model.tree_count_)):
+        return kept
     with tempfile.TemporaryDirectory() as tmp:
         path = os.path.join(tmp, "m.json")
         model.save_model(path, format="json")
@@ -1115,12 +1368,72 @@ def _eval_curve(model: Any, ev: Any, loss: str, th: int) -> np.ndarray:
     return curve
 
 
+def _doc_leaf_values(tree: dict) -> list:
+    out, stack, steps = [], [tree], 0
+    while stack:
+        node = stack.pop()
+        steps += 1
+        assert steps <= 1 << 17
+        if "value" in node:
+            out.append(float(node["value"]))
+        else:
+            stack.append(node["right"])
+            stack.append(node["left"])
+    return out
+
+
+def _shrink_trees(model: Any, k: int) -> None:
+    from . import export_cat
+
+    T = int(model.tree_count_)
+    assert 1 <= k < T
+    scale, bias = model.get_scale_and_bias()
+    meta = dict(model.get_metadata())
+    keep_lr, keep_seed = getattr(model, "_learning_rate", None), getattr(model, "_random_seed", None)
+    doc = _json_doc(model, fresh=True)
+    assert "trees" in doc and len(doc["trees"]) == T
+    doc["trees"] = doc["trees"][:k]
+    model._shira_grown_doc = None
+    export_cat.load_doc(model, doc)
+    nl = np.asarray(model.get_tree_leaf_counts(), dtype=np.int64)
+    got = np.asarray(model.get_leaf_values(), dtype=np.float64).copy()
+    assert nl.size == k and int(nl.sum()) == got.size
+    off, exact_ok = 0, True
+    for t in range(k):
+        want = np.sort(np.asarray(_doc_leaf_values(doc["trees"][t]), dtype=np.float64))
+        seg = got[off:off + int(nl[t])]
+        if want.size != seg.size:
+            exact_ok = False
+            break
+        order = np.argsort(seg, kind="stable")
+        if not bool(np.all(np.abs(seg[order] - want) <= 1e-12 * np.maximum(1.0, np.abs(want)))):
+            exact_ok = False
+            break
+        seg[order] = want
+        off += int(nl[t])
+    if exact_ok:
+        model.set_leaf_values(got)
+    model.set_scale_and_bias(scale, bias)
+    now = model.get_metadata()
+    for key, text in meta.items():
+        if key not in now:
+            now[key] = text
+    if keep_lr is not None:
+        model._learning_rate = keep_lr
+    if keep_seed is not None:
+        model._random_seed = keep_seed
+    assert int(model.tree_count_) == k
+
+
 def _cut(model: Any, ev: Any, loss: str, th: int, curve: np.ndarray | None = None) -> int:
     curve = _eval_curve(model, ev, loss, th) if curve is None else curve
     assert curve.size == model.tree_count_
     best = int(np.argmin(curve))
     if best + 1 < model.tree_count_:
-        model.shrink(best + 1)
+        if _symmetric(model):
+            model.shrink(best + 1)
+        else:
+            _shrink_trees(model, best + 1)
     assert model.tree_count_ == best + 1
     return best
 
@@ -1144,11 +1457,14 @@ def fit(model: Any, stock_fit: Any, X: Any, y: Any, kw: dict | None = None, refu
     th = max(1, min(64, env_budget() if th < 1 else th))
     t0 = time.perf_counter()
     engine = _engine_shapes_why(model, d, loss, kw) is None and _engine_sample_fit(model, d, rows, lr, loss, th, kw)
+    by_grower = (not engine and rows.size < n and _grown_shapes_why(model, d, loss, kw) is None
+                 and _grown_sample_fit(model, d, rows, lr, loss, th, kw))
+    engine = engine or by_grower
     if not engine and rows.size >= n:
-        raise RuntimeError("SHIRA's engine did not grow the all-row shapes")
+        raise RuntimeError("SHIRA's engine did not grow the all-row shapes (stock on all rows is not the sampled round)")
     if not engine:
         _sample_fit(model, stock_fit, d, rows, lr, kw)
-    grower = "SHIRA's CatBoost engine" if engine else "stock CatBoost"
+    grower = ("SHIRA's XGBoost / LightGBM grower" if by_grower else "SHIRA's CatBoost engine") if engine else "stock CatBoost"
     t1 = time.perf_counter()
     src, yv, wv = (d[0] if _has_cat(model) else _xv(d[0])), d[1], d[2]
     if _has_cat(model):
